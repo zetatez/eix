@@ -2517,6 +2517,7 @@ mod tests {
                 usage: None,
                 images: Vec::new(),
                 tool_calls: Vec::new(),
+                phase: None,
             }),
         )
     }
@@ -2537,6 +2538,7 @@ mod tests {
                     usage: None,
                     images: Vec::new(),
                     tool_calls: Vec::new(),
+                    phase: None,
                 }),
             ),
         ];
@@ -3168,6 +3170,7 @@ mod tests {
                             arguments: "{}".into(),
                         },
                     }],
+                    phase: None,
                 }),
             ));
             seq += 1;
@@ -3505,6 +3508,7 @@ mod tests {
                 usage: None,
                 images: Vec::new(),
                 tool_calls: calls,
+                phase: None,
             }),
         )
     }
@@ -3528,6 +3532,7 @@ mod tests {
                 }),
                 images: Vec::new(),
                 tool_calls: Vec::new(),
+                phase: None,
             }),
         )
     }
@@ -4028,6 +4033,7 @@ mod tests {
                     usage,
                     images: Vec::new(),
                     tool_calls: Vec::new(),
+                    phase: None,
                 }),
             )
         };

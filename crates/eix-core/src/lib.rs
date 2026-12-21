@@ -75,10 +75,10 @@ pub use event::{
     payload, ApprovalRequiredPayload, ApprovalResolvedPayload, AssistantMessagePayload,
     ClassifierAuditPayload, ContextClearedPayload, ContextCompactedPayload, ContextDropPayload,
     ContextPinPayload, ErrorPayload, Event, EventKind, HookRunPayload, HunkInfo, ImageAttachment,
-    InputAnsweredPayload, InputOption, InputQuestion, InputRequiredPayload, ModePayload,
-    PatchProposedPayload, PatchResultPayload, PermissionEvaluatedPayload, ProcessExitedPayload,
-    ProcessStartedPayload, RevertPayload, SnapshotPayload, StatusChangedPayload, ToolCallPayload,
-    ToolResultPayload, UserMessagePayload,
+    InputAnsweredPayload, InputOption, InputQuestion, InputRequiredPayload, MessagePhase,
+    ModePayload, PatchProposedPayload, PatchResultPayload, PermissionEvaluatedPayload,
+    ProcessExitedPayload, ProcessStartedPayload, RevertPayload, SnapshotPayload,
+    StatusChangedPayload, ToolCallPayload, ToolResultPayload, UserMessagePayload,
 };
 pub use message::{
     ChatMessage, FunctionCall, FunctionDefinition, ImagePart, Role, ToolCall, ToolDefinition, Usage,

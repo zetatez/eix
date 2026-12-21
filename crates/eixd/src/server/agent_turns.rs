@@ -2301,6 +2301,7 @@ impl Daemon {
                             usage: completion.usage.clone(),
                             images: final_images,
                             tool_calls: Vec::new(),
+                            phase: Some(eix_core::MessagePhase::FinalAnswer),
                         }),
                     )
                     .await?;
@@ -2404,6 +2405,7 @@ impl Daemon {
                         usage: completion.usage.clone(),
                         images: assistant_images,
                         tool_calls: completion.tool_calls.clone(),
+                        phase: Some(eix_core::MessagePhase::Commentary),
                     }),
                 )
                 .await?;

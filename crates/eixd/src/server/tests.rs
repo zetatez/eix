@@ -857,6 +857,7 @@ fn share_projection_keeps_text_and_images_only() {
             usage: None,
             images: Vec::new(),
             tool_calls: Vec::new(),
+            phase: None,
         })
         .unwrap(),
     );

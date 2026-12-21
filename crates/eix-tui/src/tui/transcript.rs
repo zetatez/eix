@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use eix_core::{
     ApprovalRequiredPayload, AssistantMessagePayload, ContextCompactedPayload,
     Event as SessionEvent, EventKind, HookRunPayload, ImageAttachment, InputRequiredPayload,
-    PatchProposedPayload, PatchResultPayload, ToolCallPayload, ToolResultPayload,
+    MessagePhase, PatchProposedPayload, PatchResultPayload, ToolCallPayload, ToolResultPayload,
     UserMessagePayload,
 };
 use ratatui::style::{Color, Modifier, Style};
@@ -81,6 +81,9 @@ const THINKING_FADE: [f32; 3] = [0.18, 0.48, 0.76];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FoldId {
     Event(u64),
+    /// A turn's collapsed collection of commentary and tool activity, keyed by
+    /// the sequence of its first stored event.
+    Activity(u64),
     Live,
 }
 
@@ -91,6 +94,16 @@ pub struct Live<'a> {
     /// Summary an in-flight compaction has written so far. It describes the
     /// history being replaced, so it renders above the live turn.
     pub compaction: Option<&'a str>,
+}
+
+/// Completion metadata shown under a finished turn's final answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnFooter {
+    pub duration_ms: u64,
+    pub rounds: u32,
+    pub tool_calls: u32,
+    pub tokens: u64,
+    pub cost: Option<f64>,
 }
 
 /// Runtime state of a child agent spawned by `spawn_agent`.
@@ -299,6 +312,10 @@ enum Block {
         reasoning: Option<String>,
         cancelled: bool,
         images: Vec<ImageAttachment>,
+        /// True for a narration message that precedes tool calls, so the
+        /// transcript can fold it into the turn's activity instead of giving it
+        /// the same weight as the final answer.
+        commentary: bool,
     },
     Tool(Box<ToolBlock>),
     Note {
@@ -356,47 +373,23 @@ pub fn render_events(
     collect_into(events, &mut blocks, &mut tool_index);
     let no_folds = HashMap::new();
     let no_subagents = HashMap::new();
-    let mut lines = Vec::new();
-    let mut slots = Vec::new();
-    let mut user_lines = Vec::new();
-    let mut math = Vec::new();
-    let mut math_pending = Vec::new();
-    let mut copy = Vec::new();
-    let mut links = Vec::new();
-    let mut copies = Vec::new();
-    for collected in blocks {
-        let piece = render_block(
-            &collected.block,
+    let rows = build_rows(&blocks);
+    let no_completions = HashMap::new();
+    let mut out = Transcript::new();
+    for row in rows {
+        let piece = render_row(
+            row,
+            &blocks,
             &no_folds,
             width,
             theme,
             &no_subagents,
-            true,
             base,
+            &no_completions,
         );
-        append_piece_parts(
-            &mut lines,
-            &mut slots,
-            &mut user_lines,
-            &mut math,
-            &mut math_pending,
-            &mut copy,
-            &mut links,
-            &mut copies,
-            piece,
-        );
+        append_piece(&mut out, piece);
     }
-    Transcript {
-        lines,
-        slots,
-        user_lines,
-        math,
-        math_pending,
-        copy,
-        links,
-        copies,
-        queued_lines: Vec::new(),
-    }
+    out
 }
 
 /// Render only the stored history. The UI caches this and renders the live
@@ -490,14 +483,285 @@ fn render_blocks(
 ) -> Transcript {
     let mut out = Transcript::new();
     for collected in blocks {
-        let piece = render_block(&collected.block, folds, width, theme, subagents, true, base);
+        let piece = render_block(
+            &collected.block,
+            folds,
+            width,
+            theme,
+            subagents,
+            true,
+            base,
+            None,
+        );
         append_piece(&mut out, piece);
     }
     out
 }
 
+/// Render one presentation row: either a single block, possibly with a
+/// completion footer, or a collapsed/expanded activity group.
+#[allow(clippy::too_many_arguments)]
+fn render_row(
+    row: Row,
+    blocks: &[Collected],
+    folds: &HashMap<FoldId, bool>,
+    width: usize,
+    theme: Theme,
+    subagents: &HashMap<String, Subagent>,
+    base: Option<&Path>,
+    completions: &HashMap<u64, TurnFooter>,
+) -> Transcript {
+    match row {
+        Row::Single(index) => {
+            let collected = &blocks[index];
+            let footer = match &collected.block {
+                Block::Assistant {
+                    seq,
+                    commentary: false,
+                    ..
+                } => completions.get(seq),
+                _ => None,
+            };
+            render_block(
+                &collected.block,
+                folds,
+                width,
+                theme,
+                subagents,
+                true,
+                base,
+                footer,
+            )
+        }
+        Row::Activity(activity) => {
+            render_activity(blocks, activity, folds, width, theme, subagents, base)
+        }
+    }
+}
+
+/// Intermediate activity for one turn. A turn that has reached its final answer
+/// folds this row to a count summary; while the turn is still working, or when
+/// a tool failed or is awaiting approval, it stays open so progress and errors
+/// remain visible.
+fn render_activity(
+    blocks: &[Collected],
+    activity: Activity,
+    folds: &HashMap<FoldId, bool>,
+    width: usize,
+    theme: Theme,
+    subagents: &HashMap<String, Subagent>,
+    base: Option<&Path>,
+) -> Transcript {
+    let id = FoldId::Activity(activity.seq);
+    let counts = activity_counts(blocks, activity);
+    let attention = activity_needs_attention(blocks, activity);
+    let open = folds
+        .get(&id)
+        .copied()
+        .unwrap_or(attention || !activity.followed_by_answer);
+    let fold = Fold { id, open };
+    let mut out = Transcript::new();
+    let arrow = if open {
+        glyphs::pick("▾", "v")
+    } else {
+        glyphs::pick("▸", ">")
+    };
+    let header = format!("  {} {}", arrow, counts.summary());
+    let style = Style::default().fg(comment(theme));
+    out.push(
+        Line::from(Span::styled(truncate(&header, width), style)),
+        Some(fold),
+    );
+    if open {
+        for collected in &blocks[activity.start..activity.end] {
+            let piece = render_block(
+                &collected.block,
+                folds,
+                width,
+                theme,
+                subagents,
+                true,
+                base,
+                None,
+            );
+            append_piece(&mut out, piece);
+        }
+    }
+    out.blank();
+    out
+}
+
+#[derive(Default)]
+struct ActivityCounts {
+    thoughts: usize,
+    reads: usize,
+    searches: usize,
+    commands: usize,
+    edits: usize,
+    tools: usize,
+    updates: usize,
+}
+
+fn count_label(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("{count} {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+impl ActivityCounts {
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.thoughts > 0 {
+            parts.push(count_label(self.thoughts, "thought", "thoughts"));
+        }
+        if self.reads > 0 {
+            parts.push(count_label(self.reads, "read", "reads"));
+        }
+        if self.searches > 0 {
+            parts.push(count_label(self.searches, "search", "searches"));
+        }
+        if self.commands > 0 {
+            parts.push(count_label(self.commands, "command", "commands"));
+        }
+        if self.edits > 0 {
+            parts.push(count_label(self.edits, "edit", "edits"));
+        }
+        if self.tools > 0 {
+            parts.push(count_label(self.tools, "tool call", "tool calls"));
+        }
+        if parts.is_empty() {
+            if self.updates > 0 {
+                parts.push(count_label(self.updates, "update", "updates"));
+            } else {
+                parts.push("activity".to_string());
+            }
+        }
+        format!("Activity · {}", parts.join(" · "))
+    }
+}
+
+fn activity_counts(blocks: &[Collected], activity: Activity) -> ActivityCounts {
+    let mut counts = ActivityCounts::default();
+    for collected in &blocks[activity.start..activity.end] {
+        match &collected.block {
+            Block::Assistant {
+                text, reasoning, ..
+            } => {
+                if reasoning
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                {
+                    counts.thoughts += 1;
+                }
+                if !text.trim().is_empty() {
+                    counts.updates += 1;
+                }
+            }
+            Block::Tool(tool) => match tool.tool.as_str() {
+                "read_file" => counts.reads += 1,
+                "apply_patch" => counts.edits += 1,
+                "exec_command" => counts.commands += 1,
+                "web_search" | "web_fetch" | "tool_search" | "lsp" => counts.searches += 1,
+                _ => counts.tools += 1,
+            },
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn activity_needs_attention(blocks: &[Collected], activity: Activity) -> bool {
+    blocks[activity.start..activity.end]
+        .iter()
+        .any(|collected| {
+            let Block::Tool(tool) = &collected.block else {
+                return false;
+            };
+            failed_result(tool)
+                || tool.result.is_none()
+                || tool
+                    .patch
+                    .as_ref()
+                    .and_then(|patch| patch.outcome)
+                    .is_some_and(|outcome| outcome != PatchOutcome::Applied)
+        })
+}
+
+fn format_duration(milliseconds: u64) -> String {
+    let seconds = milliseconds as f64 / 1000.0;
+    if seconds < 60.0 {
+        let rounded = format!("{seconds:.1}");
+        let trimmed = rounded.strip_suffix(".0").unwrap_or(&rounded);
+        format!("{trimmed}s")
+    } else {
+        let total = milliseconds / 1000;
+        let minutes = total / 60;
+        let rest = total % 60;
+        if rest == 0 {
+            format!("{minutes}m")
+        } else {
+            format!("{minutes}m {rest}s")
+        }
+    }
+}
+
+fn format_tokens(tokens: u64) -> String {
+    let compact = |value: f64, suffix: &str| {
+        let rounded = format!("{value:.1}");
+        let trimmed = rounded.strip_suffix(".0").unwrap_or(&rounded);
+        format!("{trimmed}{suffix}")
+    };
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        compact(tokens as f64 / 1_000.0, "k")
+    } else {
+        compact(tokens as f64 / 1_000_000.0, "m")
+    }
+}
+
+/// One quiet rule under a finished answer, carrying the turn's cost in time,
+/// rounds, tool calls and tokens. It lives in the transcript rather than only
+/// the status bar so a long turn has a visible end.
+fn completion_summary(out: &mut Transcript, footer: &TurnFooter, width: usize, theme: Theme) {
+    out.blank();
+    let mut parts = vec![format!(
+        "Worked for {}",
+        format_duration(footer.duration_ms)
+    )];
+    if footer.rounds > 0 {
+        parts.push(count_label(footer.rounds as usize, "round", "rounds"));
+    }
+    if footer.tool_calls > 0 {
+        parts.push(count_label(
+            footer.tool_calls as usize,
+            "tool call",
+            "tool calls",
+        ));
+    }
+    if footer.tokens > 0 {
+        parts.push(format!("{} tokens", format_tokens(footer.tokens)));
+    }
+    if let Some(cost) = footer.cost {
+        parts.push(format!("${cost:.4}"));
+    }
+    let line = format!(
+        "  {} {}",
+        glyphs::pick("──", "--"),
+        parts.join(glyphs::current().separator)
+    );
+    out.push(
+        Line::from(Span::styled(truncate(&line, width), dim(theme))),
+        None,
+    );
+    out.blank();
+}
+
 /// Render one block on its own. Keeping blocks independent is what lets the
 /// UI re-render just the block whose fold state or content changed.
+#[allow(clippy::too_many_arguments)]
 fn render_block(
     block: &Block,
     folds: &HashMap<FoldId, bool>,
@@ -506,6 +770,7 @@ fn render_block(
     subagents: &HashMap<String, Subagent>,
     images: bool,
     base: Option<&Path>,
+    footer: Option<&TurnFooter>,
 ) -> Transcript {
     let mut out = Transcript::new();
     match block {
@@ -536,6 +801,7 @@ fn render_block(
             reasoning,
             cancelled,
             images: attachments,
+            commentary: _,
         } => {
             if let Some(reasoning) = reasoning.as_deref().filter(|r| !r.trim().is_empty()) {
                 thinking(
@@ -560,6 +826,9 @@ fn render_block(
                     images,
                     base,
                 );
+            }
+            if let Some(footer) = footer {
+                completion_summary(&mut out, footer, width, theme);
             }
         }
         Block::Tool(block) => {
@@ -667,7 +936,6 @@ fn append_piece_parts(
     }
 }
 
-#[cfg(test)]
 fn append_piece(dst: &mut Transcript, piece: Transcript) {
     let mut lines = std::mem::take(&mut dst.lines);
     let mut slots = std::mem::take(&mut dst.slots);
@@ -698,49 +966,225 @@ fn append_piece(dst: &mut Transcript, piece: Transcript) {
     dst.copies = copies;
 }
 
-/// Identity of a block's rendered output. `rev` changes whenever the block's
-/// source events change, so an unchanged block is never re-parsed or
-/// re-rendered; only the block whose fold state flipped is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BlockKey {
-    rev: u64,
-    fold: Option<bool>,
-    subagents_rev: u64,
+/// One turn's intermediate activity: narration, thinking and grouped tool
+/// calls. It folds to a one-line count summary once a final answer follows.
+#[derive(Debug, Clone, Copy)]
+struct Activity {
+    start: usize,
+    end: usize,
+    seq: u64,
+    followed_by_answer: bool,
 }
 
-fn block_key(
-    block: &Block,
-    rev: u64,
-    folds: &HashMap<FoldId, bool>,
-    subagents_rev: u64,
-) -> BlockKey {
-    let (seq, foldable) = match block {
-        Block::User { seq, .. } => (*seq, false),
-        Block::Assistant { seq, reasoning, .. } => (
-            *seq,
-            reasoning
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty()),
-        ),
-        Block::Tool(tool) => (tool.seq, true),
-        Block::Compaction { seq, .. } => (*seq, true),
-        _ => (0, false),
-    };
-    BlockKey {
-        rev,
-        fold: foldable
-            .then(|| folds.get(&FoldId::Event(seq)).copied())
-            .flatten(),
-        subagents_rev: match block {
-            Block::Tool(tool) if tool.tool == "spawn_agent" => subagents_rev,
-            _ => 0,
-        },
+/// A rendered row in the history. Most blocks map one-to-one; consecutive
+/// intermediate blocks collapse into one [`Activity`] row.
+#[derive(Debug, Clone, Copy)]
+enum Row {
+    Single(usize),
+    Activity(Activity),
+}
+
+fn is_activity_barrier_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "spawn_agent"
+            | "spawn_task"
+            | "route_task"
+            | "cancel_task"
+            | "update_task"
+            | "task_report"
+            | "list_tasks"
+            | "spawn_worker"
+            | "view_image"
+            | "update_plan"
+            | "request_user_input"
+            | "ask_user"
+    )
+}
+
+fn is_activity_member(block: &Block) -> bool {
+    match block {
+        Block::Assistant { commentary, .. } => *commentary,
+        Block::Tool(tool) => !is_activity_barrier_tool(&tool.tool),
+        _ => false,
     }
 }
 
-/// Cached history rendering. New events only invalidate the blocks they touch;
-/// fold toggles only invalidate the toggled block, and its suffix is repaired
-/// by re-rendering from that block onward.
+/// Whether any final answer follows this activity before a new turn begins.
+/// A barrier tool between the activity and the answer does not reopen the
+/// earlier work; its own card stays visible on its own.
+fn has_answer_after(blocks: &[Collected], end: usize) -> bool {
+    for collected in blocks.iter().skip(end) {
+        match &collected.block {
+            Block::User { .. }
+            | Block::Note { .. }
+            | Block::Compaction { .. }
+            | Block::Error { .. } => return false,
+            Block::Assistant {
+                commentary: false, ..
+            } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn build_rows(blocks: &[Collected]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut index = 0;
+    while index < blocks.len() {
+        if is_activity_member(&blocks[index].block) {
+            let start = index;
+            while index < blocks.len() && is_activity_member(&blocks[index].block) {
+                index += 1;
+            }
+            let end = index;
+            let seq = block_seq(&blocks[start].block).unwrap_or(blocks[start].rev);
+            rows.push(Row::Activity(Activity {
+                start,
+                end,
+                seq,
+                followed_by_answer: has_answer_after(blocks, end),
+            }));
+        } else {
+            rows.push(Row::Single(index));
+            index += 1;
+        }
+    }
+    rows
+}
+
+fn block_seq(block: &Block) -> Option<u64> {
+    match block {
+        Block::User { seq, .. } | Block::Assistant { seq, .. } => Some(*seq),
+        Block::Tool(tool) => Some(tool.seq),
+        Block::Compaction { seq, .. } => Some(*seq),
+        Block::Note { .. } | Block::Error { .. } => None,
+    }
+}
+
+fn hash_mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x100000001b3)
+}
+
+fn fold_fingerprint(folds: &HashMap<FoldId, bool>, id: FoldId) -> u64 {
+    match folds.get(&id) {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+fn block_foldable(block: &Block) -> bool {
+    match block {
+        Block::Assistant { reasoning, .. } => reasoning
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty()),
+        Block::Tool(_) | Block::Compaction { .. } => true,
+        _ => false,
+    }
+}
+
+fn footer_fingerprint(footer: &TurnFooter) -> u64 {
+    let mut hash = 0xcbf29ce484222325;
+    hash = hash_mix(hash, footer.duration_ms);
+    hash = hash_mix(hash, u64::from(footer.rounds));
+    hash = hash_mix(hash, u64::from(footer.tool_calls));
+    hash = hash_mix(hash, footer.tokens);
+    match footer.cost {
+        Some(cost) => hash_mix(hash_mix(hash, cost.to_bits()), 1),
+        None => hash_mix(hash, 0),
+    }
+}
+
+/// Identity of a rendered row's output. `rev` changes whenever its source
+/// events change, so an unchanged row is never re-parsed or re-rendered; only
+/// the row whose fold state or footer flipped is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlockKey {
+    rev: u64,
+    fold: u64,
+    subagents_rev: u64,
+    footer: u64,
+}
+
+fn row_key(
+    row: Row,
+    blocks: &[Collected],
+    folds: &HashMap<FoldId, bool>,
+    subagents_rev: u64,
+    completions: &HashMap<u64, TurnFooter>,
+) -> BlockKey {
+    match row {
+        Row::Single(index) => {
+            let collected = &blocks[index];
+            let (seq, foldable) = match &collected.block {
+                Block::User { seq, .. } => (*seq, false),
+                Block::Assistant { seq, reasoning, .. } => (
+                    *seq,
+                    reasoning
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty()),
+                ),
+                Block::Tool(tool) => (tool.seq, true),
+                Block::Compaction { seq, .. } => (*seq, true),
+                _ => (0, false),
+            };
+            let footer = match &collected.block {
+                Block::Assistant {
+                    seq,
+                    commentary: false,
+                    ..
+                } => completions
+                    .get(seq)
+                    .map(footer_fingerprint)
+                    .unwrap_or_default(),
+                _ => 0,
+            };
+            BlockKey {
+                rev: collected.rev,
+                fold: if foldable {
+                    fold_fingerprint(folds, FoldId::Event(seq))
+                } else {
+                    0
+                },
+                subagents_rev: match &collected.block {
+                    Block::Tool(tool) if tool.tool == "spawn_agent" => subagents_rev,
+                    _ => 0,
+                },
+                footer,
+            }
+        }
+        Row::Activity(activity) => {
+            let mut rev = 0xcbf29ce484222325;
+            let mut fold = fold_fingerprint(folds, FoldId::Activity(activity.seq));
+            let mut subagents = 0;
+            rev = hash_mix(rev, u64::from(activity.followed_by_answer));
+            for collected in &blocks[activity.start..activity.end] {
+                rev = hash_mix(rev, collected.rev);
+                if let Some(seq) = block_seq(&collected.block) {
+                    rev = hash_mix(rev, seq);
+                    if block_foldable(&collected.block) {
+                        fold = hash_mix(fold, fold_fingerprint(folds, FoldId::Event(seq)));
+                    }
+                }
+                if matches!(&collected.block, Block::Tool(tool) if tool.tool == "spawn_agent") {
+                    subagents = subagents_rev;
+                }
+            }
+            BlockKey {
+                rev,
+                fold,
+                subagents_rev: subagents,
+                footer: 0,
+            }
+        }
+    }
+}
+
+/// Cached history rendering. New events only invalidate the rows they touch;
+/// fold toggles only invalidate the toggled row, and its suffix is repaired by
+/// re-rendering from that row onward.
 #[derive(Default)]
 pub struct HistoryCache {
     width: usize,
@@ -750,6 +1194,7 @@ pub struct HistoryCache {
     base: Option<PathBuf>,
     events_rev: u64,
     subagents_rev: u64,
+    completions_rev: u64,
     folds: HashMap<FoldId, bool>,
     keys: Vec<BlockKey>,
     starts: Vec<usize>,
@@ -785,6 +1230,7 @@ impl HistoryCache {
         folds: &HashMap<FoldId, bool>,
         base: Option<&Path>,
         math_rev: u64,
+        completions_rev: u64,
     ) -> bool {
         self.width == 0
             || self.width != width
@@ -795,6 +1241,7 @@ impl HistoryCache {
             || self.subagents_rev != subagents_rev
             || self.folds != *folds
             || self.math_rev != math_rev
+            || self.completions_rev != completions_rev
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -810,6 +1257,8 @@ impl HistoryCache {
         events_rev: u64,
         base: Option<&Path>,
         math_rev: u64,
+        completions: &HashMap<u64, TurnFooter>,
+        completions_rev: u64,
     ) {
         // Reuse collected blocks when the event log only grew. A history page
         // prepended at the front or a fork/truncation changes the prefix, so
@@ -833,28 +1282,33 @@ impl HistoryCache {
         }
         self.first_seq = events.first().map(|event| event.seq);
         self.last_seq = events.last().map(|event| event.seq);
+        let rows_now = build_rows(&self.blocks);
         // Build keys only while comparing the cached prefix, then for the suffix
-        // that actually gets replayed. Allocating a key for every block on every
+        // that actually gets replayed. Allocating a key for every row on every
         // streaming event was the largest part of an otherwise incremental render.
-        // The row budget sizes thumbnails, so a change reflows every block that
+        // The row budget sizes thumbnails, so a change reflows every row that
         // holds one; treat it like a width change rather than diffing keys.
         let common = if width != self.width || rows != self.rows || theme != self.theme {
             0
         } else {
             let mut common = 0;
-            while common < self.keys.len() && common < self.blocks.len() {
-                let collected = &self.blocks[common];
-                if self.keys[common]
-                    != block_key(&collected.block, collected.rev, folds, subagents_rev)
-                {
+            while common < self.keys.len() && common < rows_now.len() {
+                let key = row_key(
+                    rows_now[common],
+                    &self.blocks,
+                    folds,
+                    subagents_rev,
+                    completions,
+                );
+                if self.keys[common] != key {
                     break;
                 }
                 common += 1;
             }
-            // A formula that just became drawable only changes the block that
+            // A formula that just became drawable only changes the row that
             // held its placeholder. Replaying the whole transcript once per
             // finished image is what makes a session with several formulas
-            // stutter, so rebuild from that block onward and keep the prefix.
+            // stutter, so rebuild from that row onward and keep the prefix.
             if math_rev != self.math_rev {
                 if let Some(first) = self.earliest_pending_block() {
                     common = common.min(first);
@@ -863,7 +1317,7 @@ impl HistoryCache {
             common
         };
         // A width/theme change or a newly displayable image invalidates every
-        // block; otherwise reuse the matching prefix and repair only the suffix.
+        // row; otherwise reuse the matching prefix and repair only the suffix.
         if common < self.keys.len() {
             let cut = self.starts.get(common).copied().unwrap_or(self.lines.len());
             self.lines.truncate(cut);
@@ -877,15 +1331,25 @@ impl HistoryCache {
             self.keys.truncate(common);
             self.starts.truncate(common);
         }
-        for collected in self.blocks.iter().skip(common) {
+        for row in rows_now.iter().skip(common) {
             self.starts.push(self.lines.len());
-            self.keys.push(block_key(
-                &collected.block,
-                collected.rev,
+            self.keys.push(row_key(
+                *row,
+                &self.blocks,
                 folds,
                 subagents_rev,
+                completions,
             ));
-            let piece = render_block(&collected.block, folds, width, theme, subagents, true, base);
+            let piece = render_row(
+                *row,
+                &self.blocks,
+                folds,
+                width,
+                theme,
+                subagents,
+                base,
+                completions,
+            );
             append_piece_parts(
                 &mut self.lines,
                 &mut self.slots,
@@ -906,11 +1370,12 @@ impl HistoryCache {
         self.subagents_rev = subagents_rev;
         self.folds = folds.clone();
         self.math_rev = math_rev;
+        self.completions_rev = completions_rev;
     }
 
-    /// Index of the first block that still shows a formula placeholder. The
-    /// pending list is line-ordered, so its first entry names the earliest
-    /// block a finished compile can change.
+    /// Index of the first row that still shows a formula placeholder. The
+    /// pending list is line-ordered, so its first entry names the earliest row
+    /// a finished compile can change.
     fn earliest_pending_block(&self) -> Option<usize> {
         let first = self.math_pending.first()?.line;
         let mut block = 0;
@@ -1053,6 +1518,13 @@ fn collect_into(
             }
             EventKind::AssistantMessage => {
                 if let Ok(payload) = AssistantMessagePayload::deserialize(&event.payload) {
+                    // Older logs have no phase. A message carrying tool calls
+                    // was narration; a plain answer was final. A cancelled
+                    // stream stays visible as the partial answer the user saw.
+                    let commentary = match payload.phase {
+                        Some(phase) => phase == MessagePhase::Commentary,
+                        None => !payload.cancelled && !payload.tool_calls.is_empty(),
+                    };
                     push_block!(
                         event.seq,
                         Block::Assistant {
@@ -1061,6 +1533,7 @@ fn collect_into(
                             reasoning: payload.reasoning,
                             cancelled: payload.cancelled,
                             images: payload.images,
+                            commentary,
                         }
                     );
                 }
@@ -6032,5 +6505,181 @@ mod tests {
             out.lines.iter().all(|line| glyphs::line_width(line) <= 200),
             "a block overflowed the pane"
         );
+    }
+    fn assistant_event(
+        seq: u64,
+        text: &str,
+        tool_calls: bool,
+        phase: Option<MessagePhase>,
+    ) -> SessionEvent {
+        SessionEvent::new(
+            "s1",
+            seq,
+            EventKind::AssistantMessage,
+            serde_json::json!({
+                "text": text,
+                "model": "m",
+                "reasoning": "plan the step",
+                "cancelled": false,
+                "tool_calls": if tool_calls {
+                    vec![serde_json::json!({
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"file_path\":\"src/lib.rs\"}"
+                        }
+                    })]
+                } else {
+                    Vec::<serde_json::Value>::new()
+                },
+                "phase": phase.map(|phase| serde_json::to_value(phase).unwrap()),
+            }),
+        )
+    }
+
+    fn tool_events(ok: bool) -> [SessionEvent; 2] {
+        [
+            SessionEvent::new(
+                "s1",
+                3,
+                EventKind::ToolCall,
+                serde_json::json!({
+                    "call_id": "c1",
+                    "tool": "read_file",
+                    "arguments": {"file_path": "src/lib.rs"},
+                }),
+            ),
+            SessionEvent::new(
+                "s1",
+                4,
+                EventKind::ToolResult,
+                serde_json::json!({
+                    "call_id": "c1",
+                    "tool": "read_file",
+                    "ok": ok,
+                    "denied": false,
+                    "output": "file body",
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn commentary_and_tools_fold_into_activity_before_the_answer() {
+        let theme = Theme::default();
+        let mut events = vec![
+            SessionEvent::new(
+                "s1",
+                1,
+                EventKind::UserMessage,
+                serde_json::json!({"text": "read the file"}),
+            ),
+            assistant_event(2, "checking the file", true, Some(MessagePhase::Commentary)),
+            assistant_event(
+                5,
+                "the file is fine",
+                false,
+                Some(MessagePhase::FinalAnswer),
+            ),
+        ];
+        events.extend(tool_events(true));
+        events.sort_by_key(|event| event.seq);
+
+        let folded = render_events(&events, 80, theme, None);
+        let text = all_text(&folded);
+        assert!(
+            text.contains("Activity ·"),
+            "missing activity summary: {text}"
+        );
+        assert!(text.contains("1 read"), "{text}");
+        assert!(text.contains("the file is fine"), "{text}");
+        assert!(
+            !text.contains("checking the file"),
+            "commentary must fold: {text}"
+        );
+        assert!(!text.contains("file body"), "tool detail must fold: {text}");
+        assert!(folded
+            .slots
+            .iter()
+            .flatten()
+            .any(|fold| matches!(fold.id, FoldId::Activity(2))));
+
+        let mut folds = HashMap::new();
+        folds.insert(FoldId::Activity(2), true);
+        let expanded =
+            render_history_with_subagents(&events, &folds, 80, theme, &HashMap::new(), None);
+        let expanded_text = all_text(&expanded);
+        assert!(
+            expanded_text.contains("checking the file"),
+            "{expanded_text}"
+        );
+        assert!(expanded_text.contains("read_file"), "{expanded_text}");
+        assert!(
+            expanded_text.contains("the file is fine"),
+            "{expanded_text}"
+        );
+    }
+
+    #[test]
+    fn failed_activity_stays_open_after_the_answer() {
+        let theme = Theme::default();
+        let mut events = vec![
+            SessionEvent::new(
+                "s1",
+                1,
+                EventKind::UserMessage,
+                serde_json::json!({"text": "read the file"}),
+            ),
+            assistant_event(2, "checking the file", true, Some(MessagePhase::Commentary)),
+            assistant_event(5, "it failed", false, Some(MessagePhase::FinalAnswer)),
+        ];
+        events.extend(tool_events(false));
+        events.sort_by_key(|event| event.seq);
+
+        let rendered = render_events(&events, 80, theme, None);
+        let text = all_text(&rendered);
+        assert!(text.contains("it failed"), "{text}");
+        assert!(
+            text.contains("file body"),
+            "failed tool output must stay visible: {text}"
+        );
+    }
+
+    #[test]
+    fn old_logs_infer_commentary_from_tool_calls() {
+        let theme = Theme::default();
+        let events = vec![
+            assistant_event(1, "working on it", true, None),
+            assistant_event(2, "done", false, None),
+        ];
+        let rendered = render_events(&events, 80, theme, None);
+        let text = all_text(&rendered);
+        assert!(text.contains("Activity ·"), "{text}");
+        assert!(text.contains("done"), "{text}");
+        assert!(!text.contains("working on it"), "{text}");
+    }
+
+    #[test]
+    fn completion_summary_formats_time_rounds_tools_tokens_and_cost() {
+        let mut out = Transcript::new();
+        let footer = TurnFooter {
+            duration_ms: 1500,
+            rounds: 2,
+            tool_calls: 3,
+            tokens: 1500,
+            cost: Some(0.012),
+        };
+        completion_summary(&mut out, &footer, 120, Theme::default());
+        let text = all_text(&out);
+        assert!(text.contains("Worked for 1.5s"), "{text}");
+        assert!(text.contains("2 rounds"), "{text}");
+        assert!(text.contains("3 tool calls"), "{text}");
+        assert!(text.contains("1.5k tokens"), "{text}");
+        assert!(text.contains("$0.0120"), "{text}");
+        assert_eq!(format_duration(65_000), "1m 5s");
+        assert_eq!(format_duration(120_000), "2m");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(2_000_000), "2m");
     }
 }

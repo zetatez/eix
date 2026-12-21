@@ -1067,8 +1067,16 @@ impl App {
                     }
                 }
             }
+            "turn.metrics" => {
+                if let Ok(metrics) = serde_json::from_value::<TurnMetrics>(notification.params) {
+                    if !metrics.turn_id.is_empty() {
+                        self.turn_metrics.insert(metrics.turn_id.clone(), metrics);
+                    }
+                }
+            }
             "turn.completed" => {
                 if let Ok(done) = serde_json::from_value::<TurnCompleted>(notification.params) {
+                    let metrics = self.turn_metrics.remove(&done.turn_id);
                     // A blocking approval belongs to the finished turn; a staged
                     // patch survives until the user decides.
                     if self
@@ -1102,6 +1110,41 @@ impl App {
                     // the user focuses that pane; a cancelled or failed turn is
                     // covered by the attention marker instead.
                     let finished = done.error.is_none() && !done.cancelled;
+                    if finished {
+                        let duration_ms = done
+                            .duration_ms
+                            .max(metrics.as_ref().map_or(0, |item| item.duration_ms));
+                        let rounds = done
+                            .rounds
+                            .max(metrics.as_ref().map_or(0, |item| item.rounds));
+                        let tool_calls = metrics.as_ref().map_or(0, |item| item.tool_calls);
+                        let tokens = metrics.as_ref().map_or(0, |item| item.tokens);
+                        if duration_ms > 0
+                            || rounds > 0
+                            || tool_calls > 0
+                            || tokens > 0
+                            || done.cost.is_some()
+                        {
+                            let footer = transcript::TurnFooter {
+                                duration_ms,
+                                rounds,
+                                tool_calls,
+                                tokens,
+                                cost: done.cost,
+                            };
+                            let last_assistant = self.views[index]
+                                .events
+                                .iter()
+                                .rev()
+                                .find(|event| event.kind == EventKind::AssistantMessage)
+                                .map(|event| event.seq);
+                            if let Some(seq) = last_assistant {
+                                self.views[index].completions.insert(seq, footer);
+                                self.views[index].completions_rev =
+                                    self.views[index].completions_rev.wrapping_add(1);
+                            }
+                        }
+                    }
                     let background = index != self.focused;
                     self.views[index].stream = None;
                     self.views[index].folds.remove(&FoldId::Live);

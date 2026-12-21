@@ -107,6 +107,7 @@ impl App {
             process_view: None,
             transcript_search: None,
             retries: HashMap::new(),
+            turn_metrics: HashMap::new(),
             status: "connecting…".into(),
             rpc_slow: false,
             voice: None,

@@ -725,6 +725,10 @@ struct SessionView {
     subagents_rev: u64,
     /// Bumped when a display-math image in the history became drawable.
     math_rev: u64,
+    /// Completion footers keyed by the final assistant event's sequence.
+    completions: HashMap<u64, transcript::TurnFooter>,
+    /// Bumped when `completions` changes so the history cache notices.
+    completions_rev: u64,
     /// Same as `math_rev`, but for the live tail.
     tail_math_rev: u64,
     /// Last global remote-image revision seen by this pane.
@@ -806,6 +810,8 @@ impl SessionView {
             subagents: HashMap::new(),
             subagents_rev: 0,
             math_rev: 0,
+            completions: HashMap::new(),
+            completions_rev: 0,
             tail_math_rev: 0,
             remote_rev: 0,
             history_cache: None,
@@ -869,6 +875,8 @@ impl SessionView {
         self.subagents.clear();
         self.subagents_rev = self.subagents_rev.wrapping_add(1);
         self.math_rev = self.math_rev.wrapping_add(1);
+        self.completions.clear();
+        self.completions_rev = self.completions_rev.wrapping_add(1);
         self.tail_math_rev = self.tail_math_rev.wrapping_add(1);
         self.history_cache = None;
         self.tail = transcript::Transcript::new();
@@ -912,6 +920,7 @@ impl SessionView {
                 &self.folds,
                 Some(self.session.cwd.as_path()),
                 self.math_rev,
+                self.completions_rev,
             )
         });
         if !stale {
@@ -931,6 +940,8 @@ impl SessionView {
             self.events_rev,
             Some(self.session.cwd.as_path()),
             self.math_rev,
+            &self.completions,
+            self.completions_rev,
         );
         self.slots = cache.slots.clone();
         self.user_lines = cache.user_lines.clone();
@@ -3027,6 +3038,9 @@ pub struct App {
     /// by session so a background pane keeps its own wait; it is UI state, not
     /// an event, so nothing here reaches the transcript or the log.
     retries: HashMap<String, RetryBanner>,
+    /// `turn.metrics` notifications waiting for their `turn.completed`, keyed
+    /// by turn id so concurrent sessions do not overwrite each other.
+    turn_metrics: HashMap<String, TurnMetrics>,
     status: String,
     /// True while the controller reports a request waiting past
     /// `RPC_SLOW_AFTER`; the status bar middle shows `waiting for daemon…`.
@@ -4168,6 +4182,20 @@ struct TurnRetrying {
     reason: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct TurnMetrics {
+    #[serde(default)]
+    turn_id: String,
+    #[serde(default)]
+    rounds: u32,
+    #[serde(default)]
+    tool_calls: u32,
+    #[serde(default)]
+    tokens: u64,
+    #[serde(default)]
+    duration_ms: u64,
+}
+
 #[derive(Deserialize)]
 struct TurnCompleted {
     session_id: String,
@@ -4178,6 +4206,10 @@ struct TurnCompleted {
     error: Option<String>,
     #[serde(default)]
     cost: Option<f64>,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    rounds: u32,
 }
 
 #[derive(Deserialize)]

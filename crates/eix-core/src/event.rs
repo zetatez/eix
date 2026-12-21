@@ -193,10 +193,26 @@ pub struct ImageAttachment {
     pub bytes: Option<u64>,
 }
 
+/// Stage of an assistant message in its turn.
+///
+/// The model emits `Commentary` before tool calls, then a final answer with no
+/// tool calls. Cancellation keeps the streamed prefix as `PartialAnswer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantMessagePayload {
     pub text: String,
     pub model: String,
+    /// Whether this message narrated tool work or answered the user. Older
+    /// logs omit it; clients can fall back to `tool_calls.is_empty()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<MessagePhase>,
     /// Streamed chain-of-thought, when the provider exposed it. Display-only
     /// for routes that do not accept thinking blocks; replayed as a signed
     /// thinking block on routes that declare reasoning replay.
@@ -674,6 +690,7 @@ mod tests {
             usage: None,
             images: Vec::new(),
             tool_calls: Vec::new(),
+            phase: None,
         });
         assert_eq!(assistant["text"], "yo");
         assert!(assistant.get("usage").is_none());

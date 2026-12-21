@@ -2268,6 +2268,7 @@ impl Daemon {
                     usage: None,
                     images: Vec::new(),
                     tool_calls: Vec::new(),
+                    phase: Some(eix_core::MessagePhase::PartialAnswer),
                 }),
             )?;
             self.emit_event(&event);

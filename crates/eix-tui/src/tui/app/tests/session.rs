@@ -1964,3 +1964,67 @@ fn hook_output_and_failure_events_render_in_the_transcript() {
     assert!(rendered.contains("looked at repo"), "{rendered}");
     assert!(rendered.contains("boom"), "{rendered}");
 }
+
+#[test]
+fn turn_metrics_attach_a_completion_summary_to_the_final_answer() {
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    app.notification(
+        eix_core::Notification::new(
+            "session.event",
+            SessionEvent::new(
+                "s1",
+                1,
+                EventKind::AssistantMessage,
+                serde_json::json!({
+                    "text": "finished the answer",
+                    "model": "m",
+                    "cancelled": false,
+                    "phase": "final_answer",
+                }),
+            ),
+        ),
+        &tx,
+    );
+    let before = render_text(&mut app, 80, 20);
+    assert!(before.contains("finished the answer"), "{before}");
+    assert!(!before.contains("Worked for"), "{before}");
+
+    app.notification(
+        eix_core::Notification::new(
+            "turn.metrics",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "t1",
+                "rounds": 2,
+                "tool_calls": 3,
+                "tokens": 1500,
+                "duration_ms": 1500,
+            }),
+        ),
+        &tx,
+    );
+    app.notification(
+        eix_core::Notification::new(
+            "turn.completed",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "t1",
+                "cancelled": false,
+                "error": null,
+                "cost": 0.012,
+                "duration_ms": 1500,
+                "rounds": 2,
+            }),
+        ),
+        &tx,
+    );
+    let after = render_text(&mut app, 80, 20);
+    assert!(after.contains("Worked for 1.5s"), "{after}");
+    assert!(after.contains("2 rounds"), "{after}");
+    assert!(after.contains("3 tool calls"), "{after}");
+    assert!(after.contains("1.5k tokens"), "{after}");
+    assert!(after.contains("$0.0120"), "{after}");
+}
