@@ -150,9 +150,25 @@ jobs:
     # math and every task definition here so a broken suite cannot reach a
     # paid run.
     runs-on: ubuntu-latest
+    env:
+      # The offline smoke test never leaves localhost: the stub provider binds
+      # 127.0.0.1 and only the Python stdlib is used.
+      CARGO_NET_OFFLINE: "true"
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          override: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: evals
+      - name: Build local binaries
+        run: cargo build --offline --profile local --bin eix --bin eixd
       - name: Scoring math
         run: python3 evals/agent/test_score.py
       - name: Task definitions
         run: python3 evals/agent/test_tasks.py
+      - name: Offline eval self-test
+        run: python3 evals/agent/test_offline_eval.py
+      - name: Offline eval smoke
+        run: python3 evals/agent/offline_eval.py
