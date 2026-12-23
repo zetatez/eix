@@ -1498,6 +1498,179 @@ async fn a_finished_report_turn_cannot_spawn_a_verification_task_body() -> anyho
 }
 
 #[tokio::test]
+async fn a_steered_message_lifts_report_only_for_the_coordinator() -> anyhow::Result<()> {
+    run_test(
+        "a_steered_message_lifts_report_only_for_the_coordinator",
+        a_steered_message_lifts_report_only_for_the_coordinator_body(),
+    )
+    .await
+}
+
+async fn a_steered_message_lifts_report_only_for_the_coordinator_body() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-steered-report");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(coordinator_steered_report_provider(
+        listener,
+        Arc::clone(&bodies),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "write it",
+                "body": "Write the file.",
+                "write_set": [{"path": "a.txt"}],
+                "auto_dispatch": true,
+            }),
+        )
+        .await?;
+    wait_for_task_state(
+        &mut client,
+        &project_id,
+        &task.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+
+    // Wait for the coordinator's automatic report turn, then steer it while it
+    // is still answering.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "coordinator was never woken");
+        let notification = tokio::time::timeout(remaining, client.next_notification()).await??;
+        if notification.method == "turn.started"
+            && notification.params["session_id"] == coordinator_id.as_str()
+        {
+            break;
+        }
+    }
+    let steered: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({
+                "session_id": coordinator_id,
+                "text": "please check the board now",
+            }),
+        )
+        .await?;
+    assert!(
+        steered.queued,
+        "the message should join the running report turn"
+    );
+
+    let mut saw_queued = false;
+    let mut saw_steered = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "the coordinator turn never completed");
+        let notification = tokio::time::timeout(remaining, client.next_notification()).await??;
+        match notification.method.as_str() {
+            "prompt.queued" if notification.params["session_id"] == coordinator_id.as_str() => {
+                saw_queued = true;
+                assert_eq!(notification.params["steering"], true);
+            }
+            "prompt.steered" if notification.params["session_id"] == coordinator_id.as_str() => {
+                saw_steered = true;
+                assert_eq!(notification.params["count"], 1);
+            }
+            "turn.completed" if notification.params["session_id"] == coordinator_id.as_str() => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_queued, "prompt.queued was not emitted");
+    assert!(saw_steered, "prompt.steered was not emitted");
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 200}),
+        )
+        .await?;
+    assert!(
+        user_texts(&attached)
+            .iter()
+            .any(|text| text == "please check the board now"),
+        "the steered message must appear in the transcript: {:#?}",
+        attached.events
+    );
+    let board_reads: Vec<_> = attached
+        .events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::ToolResult && event.payload["tool"] == "list_tasks"
+        })
+        .collect();
+    assert!(
+        !board_reads.is_empty(),
+        "the steered turn did not call list_tasks: {:#?}",
+        attached.events
+    );
+    assert!(
+        board_reads
+            .iter()
+            .all(|event| event.payload["denied"] == false),
+        "list_tasks was still refused as report-only: {:#?}",
+        attached.events
+    );
+    assert!(
+        attached.events.iter().any(|event| {
+            event.kind == EventKind::AssistantMessage
+                && event.payload["text"] == "acting on the request"
+        }),
+        "the coordinator did not act on the steered message: {:#?}",
+        attached.events
+    );
+    assert!(
+        bodies
+            .lock()
+            .await
+            .iter()
+            .any(|body| body.contains("report-only restriction is lifted")),
+        "the steered round must be told the report-only restriction is lifted"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_report_finishing_during_the_coordinator_turn_is_replayed_after_it() -> anyhow::Result<()>
 {
     run_test(

@@ -234,7 +234,9 @@ impl Daemon {
     ) -> Result<usize> {
         let session = self.require_session(session_id)?;
         let mut drained = 0;
+        let mut user_steered = false;
         while let Some(prompt) = self.take_queued(session_id).await {
+            let relay = prompt.origin.as_deref() == Some("relay");
             let config = self.config.load();
             let images =
                 match load_images(&session.cwd, config.as_ref(), &prompt.images, &self.blobs).await
@@ -262,9 +264,25 @@ impl Daemon {
                 )
                 .await?;
             self.emit_event(&event);
+            // A relay prompt is still automatic reporting; anything else is a
+            // user instruction (or a goal wake) that needs normal tool access.
+            user_steered |= !relay;
             drained += 1;
         }
         if drained > 0 {
+            // A user message that joined a report-only relay turn turns it
+            // into a normal turn: the instructions must be able to route work
+            // and inspect the board instead of being refused as verification.
+            if user_steered {
+                if let Ok(mut turns) = self.report_only_turns.lock() {
+                    if turns
+                        .get(session_id)
+                        .is_some_and(|marked| marked == turn_id)
+                    {
+                        turns.remove(session_id);
+                    }
+                }
+            }
             self.emit_value(
                 "prompt.steered",
                 json!({

@@ -310,6 +310,44 @@ async fn coordinator_tries_to_verify_provider(
     }
 }
 
+/// The coordinator's automatic report turn answers slowly so the user can steer
+/// it; once steered, it calls `list_tasks` to prove report-only was lifted.
+async fn coordinator_steered_report_provider(
+    listener: TcpListener,
+    bodies: Arc<Mutex<Vec<String>>>,
+) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body.clone());
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let report = body.contains("Finished work follows");
+            let steered = body.contains("please check the board now");
+            let events = if report && !steered {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                final_text("the work is finished")
+            } else if steered && !used_tool(&value, "list_tasks") {
+                if body.contains("report-only restriction is lifted") {
+                    tool_call_event(json!({}), "list_tasks", "call_board")
+                } else {
+                    final_text("missing lifted notice")
+                }
+            } else if used_tool(&value, "list_tasks") {
+                final_text("acting on the request")
+            } else {
+                final_text("unexpected")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
 /// Coordinator requests answer slowly so a worker can finish while the user's
 /// coordinator turn is still running; worker requests answer immediately.
 async fn slow_coordinator_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {

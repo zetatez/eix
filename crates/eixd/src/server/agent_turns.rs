@@ -109,6 +109,11 @@ fn same_goal_reason(previous: &str, next: &str) -> bool {
 
 const GOAL_CONTEXT_COMPACT_FAILED: &str = "The goal reviewer's context could not be compacted";
 const GOAL_CONTEXT_REBUILD_FAILED: &str = "The goal reviewer's context could not be rebuilt";
+const REPORT_ONLY_LIFTED_NOTICE: &str = "A user message arrived while this turn was relaying \
+finished work. The report-only restriction is lifted: treat the newest message as the current \
+request, use the needed tools to answer or route it, and update the goal if its objective \
+changed. The finished-work summary still belongs in this turn unless the new message supersedes \
+it.";
 
 fn parse_goal_verdict(text: &str) -> Option<GoalVerdict> {
     let start = text.find('{')?;
@@ -1595,7 +1600,13 @@ impl Daemon {
                 // is recorded as user input here, so the refreshed ledger
                 // carries it into the next request instead of making the user
                 // wait for the turn to end.
-                self.drain_steered_prompts(session_id, turn_id).await?;
+                let report_only = self.is_report_only_turn(session_id, turn_id);
+                if self.drain_steered_prompts(session_id, turn_id).await? > 0
+                    && report_only
+                    && !self.is_report_only_turn(session_id, turn_id)
+                {
+                    notices.push(REPORT_ONLY_LIFTED_NOTICE.to_string());
+                }
                 let before = events.len();
                 self.refresh_turn_events(session_id, &mut events, &mut last_seq)
                     .await?;
@@ -2325,10 +2336,14 @@ impl Daemon {
                 // A prompt that arrived while the final response streamed
                 // belongs to this turn. Record it and answer it now rather
                 // than ending the turn with the question unanswered.
-                if session.origin != SessionOrigin::Agent
-                    && self.drain_steered_prompts(session_id, turn_id).await? > 0
-                {
-                    continue;
+                if session.origin != SessionOrigin::Agent {
+                    let report_only = self.is_report_only_turn(session_id, turn_id);
+                    if self.drain_steered_prompts(session_id, turn_id).await? > 0 {
+                        if report_only && !self.is_report_only_turn(session_id, turn_id) {
+                            notices.push(REPORT_ONLY_LIFTED_NOTICE.to_string());
+                        }
+                        continue;
+                    }
                 }
                 self.transition(session_id, SessionStatus::Idle)?;
                 let duration_ms = turn_started.elapsed().as_millis() as u64;
