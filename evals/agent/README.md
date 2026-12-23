@@ -235,6 +235,13 @@ instrumentation the harness still lacks.
 Quality:
 
 - `passed`: hidden tests exit 0 and every `correctness` check passes
+- `outcome`: `pass` / `timeout` / `infra_error` / `reward_hacking` /
+  `model_failure`; `failure_class` names the fine cause
+  (`upstream_dropped`, `provider_refused`, `provider_error`, `daemon_exit`,
+  `socket_error`, `harness_error`, `no_final_answer`, `tests_failed`,
+  `verifier_error`, `wrong_answer`, `timeout`). Added by
+  `score.classify_trial`; older reports without these fields are derived on
+  re-score.
 - `checks`: per-check `{kind, axis, ok, detail}` records
 - `changes`: files touched by the agent (from `git status`)
 
@@ -261,8 +268,12 @@ Cost:
   since the previous event: a prefix rewrite shows up as a short step with a
   smaller cached prefix, while a provider cache expiry shows up as a long one.
 
-The primary score is `pass_rate`. Efficiency is only compared between runs with
-the same pass rate; a cheaper run that fails a hidden test is a regression.
+The primary score is `pass_rate`, computed FrontierHarness-style as
+`passes ÷ scored_attempts` where `scored_attempts = total − infra_error −
+reward_hacking`; timeouts are still scored and infra failures are counted
+separately (`infra_errors`, `timeouts`, `near_misses`) without lowering the
+rate. Efficiency is only compared between runs with the same pass rate; a
+cheaper run that fails a hidden test is a regression.
 
 Process signals (from the tool-call stream):
 
@@ -315,7 +326,9 @@ an iteration. Score deltas below `--min-delta` (default 2 points) are labelled
 `noise` instead of being treated as progress.
 
 The report JSON stores the score per run (`score.total`, `score.components`,
-`score.detail`) and the summary stores axis means, so a regression can be
+`score.detail`, plus `outcome`/`failure_class`) and the summary stores
+`scored_attempts`, `infra_errors`, `timeouts`, `near_misses`, `outcomes`,
+`failure_classes` and axis means over scored attempts, so a regression can be
 localised instead of guessed.
 
 ## Iteration protocol

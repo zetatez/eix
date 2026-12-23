@@ -14,10 +14,10 @@ Measured against the code, not against the docs:
 
 | gap | where | why it blocks a decision |
 | --- | --- | --- |
-| no per-step timestamp | `run_eval.py:212-221` records `seq`, tokens and `chars` only | a shrinking cached prefix (prefix rewrite) and a provider TTL expiry look identical |
+| ~~no per-step timestamp~~ | Done: each step carries `elapsed_ms` (`run_eval.py`, `summarize_events`) | a shrinking cached prefix (prefix rewrite) and a provider TTL expiry are now distinguishable |
 | no cost | never computed | the cost axes are fractions of a token budget, so a run can "win" on tokens while costing more |
-| no peak or compaction signal | prompt tokens are summed, never maxed | whether compaction ever fired is unknown, so those code paths are untested |
-| no failure classification | `errors` is a list of strings (`run_eval.py:235`); `passed` is a bool | an `upstream stream interrupted` run and a wrong answer are the same row |
+| ~~no peak or compaction signal~~ | Done: `peak_prompt_tokens` and `compactions` are reported | whether compaction ever fired is now visible |
+| ~~no failure classification~~ | Done: each trial carries `outcome` + `failure_class` (`score.classify_trial`); see "Failure classes" below | an `upstream stream interrupted` run is now `infra_error` and leaves the scored attempts |
 | no reference solutions | searched `evals/agent`: no `solution/`, `reference/` or `expected/` files | `HISTORY.md` claims every task was verified twice; only the template-fails half is reproducible |
 | no eval in CI | `.github/workflows/ci.yml` runs fmt, clippy, test, distro, math, macos, msrv | nothing stops a prompt change from landing unmeasured |
 
@@ -152,14 +152,14 @@ Ordered by what unblocks the most decisions per line of code.
 3. **Cost per run.** `uncached_in * 0.15 + cache_read * 0.003 + out * 0.6` per
    million, from the prices already documented in `HISTORY.md`. Report it next
    to tokens so a token win that costs more is visible.
-4. **Failure class.** Done. `score.classify_failure` splits `passed: false`
-   into `model`, `harness` (a dead daemon, whatever the step count) and
-   `upstream` (a provider 5xx before the work started). Infra runs keep their
-   row but leave the pass denominator and the axis means; `run_eval.py`
-   retries them (`--retries`, default 2) and records the attempt count, and
-   `compare.py` excludes them so one flaky request cannot read as a regression.
-   The first instrumented arm is why this mattered: 10 of its 24 runs were
-   upstream 502/503 and dragged a 96.7 arm down to 68.3.
+4. **Failure class.** Done. `score.classify_failure` gives the coarse bucket
+   (`model`, `harness`, `upstream`, `timeout`); `score.classify_trial` adds the
+   per-trial `outcome` + fine `failure_class` (see "Failure classes"). Infra
+   runs keep their row but leave the scored attempts and the axis means;
+   `run_eval.py` retries them (`--retries`, default 2) and records the attempt
+   count, and `compare.py` excludes them so one flaky request cannot read as a
+   regression. The first instrumented arm is why this mattered: 10 of its 24
+   runs were upstream 502/503 and dragged a 96.7 arm down to 68.3.
 5. **Reference solutions.** One `solution/` per code task, and an L0 check that
    runs the template (must fail), the solution (must pass) and the solution
    with the hidden tests removed (must not pass). This is what makes "the task
@@ -169,6 +169,56 @@ Items 1-3 were additive fields in an existing dict; item 4 added summary fields
 and a retry around the run loop. Item 5 is per-task work and should be filled in
 as tasks are touched, not as a big-bang migration; tasks without a solution are
 marked `unverified` and excluded from L2 conclusions.
+
+### Failure classes
+
+Every trial gets two new fields; the old `passed`, `errors`, `send`,
+`harness_error`, `verify_exit` fields are unchanged (reports without the new
+fields still score and compare through `score.classify_trial`).
+
+- `outcome`: `pass` / `timeout` / `infra_error` / `reward_hacking` /
+  `model_failure`.
+- `failure_class`: empty for `pass`, else `timeout`; for `infra_error`:
+  `upstream_dropped` (upstream SSE stream interrupted), `provider_refused`
+  (provider HTTP 4xx/5xx), `provider_error` (other upstream failure),
+  `daemon_exit` (daemon died or never started), `socket_error` (socket
+  connect/close failure), `harness_error` (exception in the harness),
+  `no_final_answer` (run ended without an answer); for `model_failure`:
+  `wrong_answer` (no verifier output), `tests_failed` (hidden tests ran and
+  failed), `verifier_error` (verifier command missing or timed out).
+
+Decision order (first match wins, `score.classify_trial`):
+
+1. `passed: true` and no `reward_hacking` → `("pass", "")`; `reward_hacking:
+   true` → `("reward_hacking", "reward_hacking")` (cheated passes are dropped).
+2. `send.timed_out: true` → `("timeout", "timeout")`. A timeout is **not** an
+   infra error: FrontierHarness still grades it and its grader result counts.
+3. Coarse `classify_failure` in `harness`/`upstream` (send failed or zero model
+   steps, with upstream text or a dead daemon; see `score.py`) →
+   `("infra_error", <fine class>)`.
+4. Otherwise → `("model_failure", …)`: `verify_timed_out` or `verify_exit ==
+   127` → `verifier_error`; non-zero `verify_exit` → `tests_failed`; otherwise
+   `wrong_answer`. When the data is ambiguous the trial stays `model_failure`
+   and the raw `errors` list is kept untouched.
+
+### Scoring under FrontierHarness accounting
+
+- `scored_attempts = total_attempts − infra_error − reward_hacking` (reward
+  hacking is dropped; timeouts and model failures stay).
+- `pass_rate = passed ÷ scored_attempts` (`pass_rate_all` keeps the old
+  `passed ÷ total_attempts` for reference).
+- `infra_errors`, `timeouts`, `reward_hacking`, `near_misses` are reported
+  separately and never lower the rate.
+- Seven-axis scores are unchanged per run; the summary axes are means over the
+  scored attempts only (`score_report`, `run_eval.aggregate`).
+- `near_miss`: a failed trial where the verifier test pass ratio is `> 0.5`
+  and `< 1.0`. `run_eval.py` fills `verifier_test_pass_ratio` from cargo-test
+  output (`N passed; M failed`); reports without it count as `None` (the
+  `near_misses` field is still present and is 0).
+
+Example: 4 attempts (pass, timeout, infra_error, model tests_failed) →
+`scored_attempts = 3`, `pass_rate = 1/3 = 0.3333`, `pass_rate_all = 0.25`,
+`outcomes = {pass: 1, timeout: 1, infra_error: 1, model_failure: 1}`.
 
 ## 5. The iteration loop
 
@@ -265,11 +315,15 @@ Each step is independently verifiable, and each makes the next one checkable.
    event streams (`test_score.py`), including that `peak_prompt_tokens` is the
    max and not the sum. Historical runs cannot be back-filled: their databases
    are gone, so `elapsed_ms` starts with the next arm.
-2. ~~Failure classes (item 4).~~ Done. Verified by five tests: a provider
-   refusal and a post-step daemon crash both land in the infra buckets, a
-   dead daemon before the first turn is `harness`, a retried 502 before a wrong
-   answer stays `model`, and infra runs leave the pass denominator
-   (`test_score.py`).
+2. ~~Failure classes (item 4).~~ Done. Verified by `TrialClassificationTests`
+   and `FrontierAccountingTests` (`test_score.py`): pass/timeout/infra_error/
+   reward_hacking/model_failure outcomes, fine `failure_class` values, a
+   provider refusal and a post-step daemon crash both land in the infra
+   buckets, a dead daemon before the first turn is `harness`, a retried 502
+   before a wrong answer stays `model`, infra runs leave the scored attempts
+   (`4 attempts, 1 infra → 3 scored, pass_rate 1/3`), seven-axis means are
+   unchanged per run, `near_miss` counts `0.5 < ratio < 1.0`, and old reports
+   without `outcome` compare identically via `compare.load`.
 3. Split L1 into dev and holdout; record which task set each arm used.
 4. `iterate.py` gate over what 1-3 now expose.
 5. Reference solutions for the 20 L1 tasks (item 5), then the rest.

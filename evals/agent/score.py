@@ -296,9 +296,175 @@ UPSTREAM_MARKERS = (
     "connection refused",
     "connection reset",
     "too many requests",
+    "stream interrupted",
+    "upstream stream",
 )
 
 INFRA_CLASSES = ("harness", "upstream")
+
+# Fine-grained failure classes ("failure_class") under the coarse
+# classify_failure buckets (model/harness/upstream). Every trial gets an
+# `outcome` (pass/timeout/infra_error/reward_hacking/model_failure) and a
+# detailed `failure_class`; see METHOD.md "Failure classes".
+OUTCOMES = ("pass", "timeout", "infra_error", "reward_hacking", "model_failure")
+UPSTREAM_CLASSES = ("upstream_dropped", "provider_error", "provider_refused")
+HARNESS_CLASSES = ("daemon_exit", "socket_error", "harness_error", "no_final_answer")
+MODEL_CLASSES = ("wrong_answer", "tests_failed", "verifier_error")
+
+
+def _trial_text(result: dict) -> str:
+    send = result.get("send") or {}
+    metrics = result.get("metrics") or {}
+    parts = [
+        send.get("stderr"),
+        send.get("stdout"),
+        result.get("harness_error"),
+        result.get("daemon_log"),
+        " ".join(str(e) for e in (metrics.get("errors") or [])),
+    ]
+    return " ".join(str(p or "") for p in parts).lower()
+
+
+def _verifier_failed(result: dict) -> bool:
+    """The verifier ran and reported failing tests (tests_failed)."""
+    if result.get("verify_timed_out"):
+        return False
+    verify_exit = result.get("verify_exit")
+    if verify_exit is None or isinstance(verify_exit, bool):
+        return False
+    if not isinstance(verify_exit, int):
+        return False
+    # 127 is "command not found": the verifier never ran (verifier_error).
+    return verify_exit not in (0, 127)
+
+
+def _verifier_error(result: dict) -> bool:
+    """The verifier command could not run (timeout or missing tool)."""
+    if result.get("verify_timed_out"):
+        return True
+    verify_exit = result.get("verify_exit")
+    return verify_exit == 127 or (
+        verify_exit is None and (result.get("verify_output") or "") != ""
+    )
+
+
+def classify_trial(result: dict) -> tuple[str, str]:
+    """Return `(outcome, failure_class)` for one trial.
+
+    Order of decisions (first match wins):
+      1. passed                                  -> ("pass", "")
+      2. reward hacking flagged                  -> ("reward_hacking", "reward_hacking")
+      3. send timed out                          -> ("timeout", "timeout")
+      4. infra (upstream / harness) from coarse classify_failure
+                                                -> ("infra_error", <coarse>)
+      5. model failure: tests_failed / verifier_error / wrong_answer
+                                                 -> ("model_failure", <fine>)
+
+    A timeout is NOT an infra error: the grader result still counts, matching
+    FrontierHarness's "timeouts are still graded".
+    """
+    if result.get("reward_hacking"):
+        return ("reward_hacking", "reward_hacking")
+    if result.get("passed"):
+        return ("pass", "")
+    send = result.get("send") or {}
+    if send.get("timed_out"):
+        return ("timeout", "timeout")
+    coarse = classify_failure(result)
+    if coarse in ("harness", "upstream"):
+        return ("infra_error", _infra_failure_class(result, coarse))
+    # model failure: distinguish hidden tests failed from no answer at all.
+    if _verifier_failed(result):
+        return ("model_failure", "tests_failed")
+    if _verifier_error(result):
+        return ("model_failure", "verifier_error")
+    return ("model_failure", "wrong_answer")
+
+
+def _infra_failure_class(result: dict, coarse: str) -> str:
+    """Narrow the coarse upstream/harness bucket with the observed signal."""
+    if coarse == "upstream":
+        send = result.get("send") or {}
+        text = _trial_text(result)
+        if "upstream stream" in text or "stream interrupted" in text:
+            return "upstream_dropped"
+        if send.get("exit") not in (0, None) and any(
+            m in text for m in UPSTREAM_MARKERS
+        ):
+            return "provider_refused"
+        return "provider_error"
+    # harness
+    if result.get("harness_error"):
+        return "harness_error"
+    text = _trial_text(result)
+    if "socket" in text or "closed the connection" in text or "socket_error" in text:
+        return "socket_error"
+    if "daemon" in text:
+        return "daemon_exit"
+    metrics = result.get("metrics") or {}
+    if int(metrics.get("model_steps") or 0) == 0:
+        return "daemon_exit"
+    return "no_final_answer"
+
+
+def scored_outcome(result: dict) -> str:
+    """The FrontierHarness scoring bucket: pass/timeout/model_failure count as
+    scored attempts; infra_error and reward_hacking (when dropped) do not."""
+    outcome, _ = classify_trial(result)
+    return outcome
+
+
+def attempt_counts(results: list[dict], drop_reward_hacking: bool = True) -> dict:
+    """FrontierHarness-style attempt arithmetic.
+
+    scored_attempts = total - infra_error (- reward_hacking when dropped)
+    pass_rate = passed ÷ scored_attempts
+    timeouts are scored (grader result counts); near_misses are counted from
+    verifier test ratios where available (>50% and <100%).
+    """
+    total = len(results)
+    outcomes = [scored_outcome(r) for r in results]
+    infra = sum(1 for o in outcomes if o == "infra_error")
+    timeouts = sum(1 for o in outcomes if o == "timeout")
+    hacking = sum(1 for o in outcomes if o == "reward_hacking")
+    excluded = infra + (hacking if drop_reward_hacking else 0)
+    scored = total - excluded
+    # Only passes from scored attempts count; a dropped reward-hacking pass
+    # must not inflate the rate above 1.
+    passed_scored = sum(
+        1
+        for r, o in zip(results, outcomes)
+        if o not in ("infra_error", "reward_hacking") and r.get("passed")
+    )
+    passed_all = sum(1 for r in results if r.get("passed"))
+    near_misses = sum(1 for r in results if is_near_miss(r))
+    return {
+        "total_attempts": total,
+        "scored_attempts": scored,
+        "infra_errors": infra,
+        "timeouts": timeouts,
+        "reward_hacking": hacking,
+        "near_misses": near_misses,
+        "passed": passed_all,
+        "passed_scored": passed_scored,
+        "pass_rate": round(passed_scored / scored, 4) if scored else 0.0,
+        "pass_rate_all": round(passed_all / total, 4) if total else 0.0,
+    }
+
+
+def is_near_miss(result: dict) -> bool:
+    """>50% and <100% of verifier tests passed but the trial failed."""
+    if result.get("passed"):
+        return False
+    ratio = result.get("verifier_test_pass_ratio")
+    if ratio is None:
+        tests = result.get("verifier_tests") or []
+        if tests:
+            ok = sum(1 for t in tests if t.get("status") == "passed" or t.get("ok"))
+            ratio = ok / len(tests) if tests else None
+    if ratio is None:
+        return False
+    return 0.5 < float(ratio) < 1.0
 
 
 def classify_failure(result: dict) -> str | None:
@@ -316,9 +482,14 @@ def classify_failure(result: dict) -> str | None:
     """
     if result.get("passed"):
         return None
+    send = result.get("send") or {}
+    # A trial that hit the wall-clock limit is still graded (FrontierHarness:
+    # "timeouts are still graded; the grader's result counts"), so it is not
+    # an infra exclusion.
+    if send.get("timed_out"):
+        return "timeout"
     if result.get("harness_error"):
         return "harness"
-    send = result.get("send") or {}
     metrics = result.get("metrics") or {}
     steps = int(metrics.get("model_steps") or 0)
     text = " ".join(
@@ -346,16 +517,27 @@ def score_report(report: dict) -> dict:
         # Always recompute so a report scored by an older version of this
         # module is compared on the current rules.
         result["score"] = score_run(result)
+        outcome, failure_class = classify_trial(result)
+        result["outcome"] = outcome
+        result["failure_class"] = failure_class
 
-    # Runs the provider refused or the harness lost say nothing about the
-    # model. They stay in the pass counts, but never in a rate or an axis mean.
+    # FrontierHarness accounting: infra failures (and reward hacking, when
+    # dropped) leave the scored attempts; timeouts and model failures stay.
     valid, infra = [], []
     for result in results:
-        (infra if classify_failure(result) in INFRA_CLASSES else valid).append(result)
+        outcome = scored_outcome(result)
+        if outcome == "infra_error":
+            infra.append(result)
+        elif outcome != "reward_hacking":
+            valid.append(result)
     counts = {}
+    outcomes = {}
     for result in results:
         kind = classify_failure(result) or "pass"
         counts[kind] = counts.get(kind, 0) + 1
+        outcome = scored_outcome(result)
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    attempts = attempt_counts(results)
     base = valid or results
 
     by_axis = {}
@@ -380,16 +562,18 @@ def score_report(report: dict) -> dict:
     return {
         "runs": len(results),
         "passed": sum(1 for r in results if r.get("passed")),
-        "pass_rate": (
-            round(sum(1 for r in base if r.get("passed")) / len(base), 4)
-            if base
-            else 0.0
-        ),
+        "pass_rate": attempts["pass_rate"],
         "pass_rate_all": (
             round(sum(1 for r in results if r.get("passed")) / len(results), 4)
             if results
             else 0.0
         ),
+        "scored_attempts": attempts["scored_attempts"],
+        "infra_errors": attempts["infra_errors"],
+        "timeouts": attempts["timeouts"],
+        "reward_hacking": attempts["reward_hacking"],
+        "near_misses": attempts["near_misses"],
+        "outcomes": outcomes,
         "valid_runs": len(valid),
         "infra_runs": len(infra),
         "failure_classes": counts,
@@ -446,6 +630,13 @@ def markdown(summary: dict, label: str) -> str:
         f"- valid runs: **{summary['valid_runs']}/{summary['runs']}** "
         f"(pass rate {summary['pass_rate']:.0%} over valid, "
         f"{summary['pass_rate_all']:.0%} over all)",
+        f"- scored attempts: **{summary['scored_attempts']}** "
+        f"(infra errors {summary['infra_errors']}, timeouts {summary['timeouts']}, "
+        f"near misses {summary['near_misses']})",
+        f"- outcomes: "
+        + ", ".join(
+            f"{kind} {count}" for kind, count in sorted(summary["outcomes"].items())
+        ),
         f"- failure classes: "
         + ", ".join(
             f"{kind} {count}"

@@ -383,6 +383,19 @@ def final_assistant_text(events: list[dict]) -> str:
     return ""
 
 
+def parse_verifier_counts(output: str) -> tuple[int, int] | None:
+    """Sum cargo-test style `N passed; M failed` summaries, or None."""
+    passed = failed = 0
+    found = False
+    for match in re.finditer(
+        r"test result: \w+\.\s+(\d+) passed;\s+(\d+) failed;", output
+    ):
+        passed += int(match.group(1))
+        failed += int(match.group(2))
+        found = True
+    return (passed, failed) if found else None
+
+
 def strip_tests(source: str) -> str:
     """Drop a trailing `#[cfg(test)]` module so test helpers can use `unwrap`."""
     index = source.find("#[cfg(test)]")
@@ -666,18 +679,29 @@ def run_task(task_dir: Path, args: argparse.Namespace, repeat: int) -> dict:
         if verify_cmd:
             verify = run(verify_cmd, cwd=repo, env=env, timeout=args.verify_timeout)
             result["verify_exit"] = verify["exit"]
+            result["verify_timed_out"] = bool(verify.get("timed_out"))
             result["verify_output"] = (verify["stdout"] + verify["stderr"])[-8000:]
             result["verify_duration_s"] = verify["duration_s"]
             verify_ok = verify["exit"] == 0
+            counts = parse_verifier_counts(result["verify_output"])
+            if counts is not None:
+                passed_tests, failed_tests = counts
+                result["verifier_passed_tests"] = passed_tests
+                result["verifier_failed_tests"] = failed_tests
+                total = passed_tests + failed_tests
+                if total:
+                    result["verifier_test_pass_ratio"] = round(passed_tests / total, 4)
         else:
             verify_ok = True
 
         gating = [check for check in result["checks"] if check["axis"] == "correctness"]
         result["passed"] = verify_ok and all(check["ok"] for check in gating)
         result["score"] = scoring.score_run(result)
+        result["outcome"], result["failure_class"] = scoring.classify_trial(result)
         return result
     except Exception as exc:  # keep the run report even when the harness fails
         result["harness_error"] = f"{type(exc).__name__}: {exc}"
+        result["outcome"], result["failure_class"] = scoring.classify_trial(result)
         return result
     finally:
         remove_injected(injected, repo)
@@ -702,15 +726,24 @@ def aggregate(results: list[dict]) -> dict:
     passed = [r for r in results if r["passed"]]
     # The provider refusing a request is not the model getting it wrong. Those
     # runs stay visible but are excluded from rates and axis means.
+    # FrontierHarness accounting: infra failures and reward-hacking runs leave
+    # the scored attempts; timeouts and model failures stay.
     valid = [
-        r for r in results if scoring.classify_failure(r) not in scoring.INFRA_CLASSES
+        r
+        for r in results
+        if scoring.scored_outcome(r) not in ("infra_error", "reward_hacking")
     ]
-    infra = [r for r in results if scoring.classify_failure(r) in scoring.INFRA_CLASSES]
+    infra = [r for r in results if scoring.scored_outcome(r) == "infra_error"]
+    scored = valid
+    attempts = scoring.attempt_counts(results)
     classes: dict[str, int] = {}
+    outcomes: dict[str, int] = {}
     for result in results:
         kind = scoring.classify_failure(result) or "pass"
         classes[kind] = classes.get(kind, 0) + 1
-    base = valid or results
+        outcome = scoring.scored_outcome(result)
+        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+    base = scored or results
     prompt = sum(r["metrics"].get("prompt_tokens", 0) for r in runs)
     completion = sum(r["metrics"].get("completion_tokens", 0) for r in runs)
     cache_read = sum(r["metrics"].get("cache_read_tokens", 0) for r in runs)
@@ -719,10 +752,14 @@ def aggregate(results: list[dict]) -> dict:
     return {
         "runs": len(results),
         "passed": len(passed),
-        "pass_rate": (
-            round(sum(1 for r in base if r["passed"]) / len(base), 4) if base else 0.0
-        ),
+        "pass_rate": attempts["pass_rate"],
         "pass_rate_all": (round(len(passed) / len(results), 4) if results else 0.0),
+        "scored_attempts": attempts["scored_attempts"],
+        "infra_errors": attempts["infra_errors"],
+        "timeouts": attempts["timeouts"],
+        "reward_hacking": attempts["reward_hacking"],
+        "near_misses": attempts["near_misses"],
+        "outcomes": outcomes,
         "valid_runs": len(valid),
         "infra_runs": len(infra),
         "failure_classes": classes,
@@ -773,6 +810,13 @@ def markdown_report(
         f"- valid runs: **{summary['valid_runs']}/{summary['runs']}** "
         f"(pass rate {summary['pass_rate']:.0%} over valid, "
         f"{summary['pass_rate_all']:.0%} over all)",
+        f"- scored attempts: **{summary['scored_attempts']}** "
+        f"(infra errors {summary['infra_errors']}, timeouts {summary['timeouts']}, "
+        f"near misses {summary['near_misses']})",
+        f"- outcomes: "
+        + ", ".join(
+            f"{kind} {count}" for kind, count in sorted(summary["outcomes"].items())
+        ),
         f"- failure classes: "
         + ", ".join(
             f"{kind} {count}"
@@ -828,6 +872,11 @@ def markdown_report(
         for result in failed:
             lines.append(f"### {result['task']} (repeat {result['repeat']})")
             lines.append("")
+            if result.get("outcome"):
+                outcome_line = f"- outcome: `{result['outcome']}`"
+                if result.get("failure_class"):
+                    outcome_line += f" (`{result['failure_class']}`)"
+                lines.append(outcome_line)
             if result.get("harness_error"):
                 lines.append(f"harness error: `{result['harness_error']}`")
             if result.get("send"):
@@ -912,8 +961,9 @@ def main() -> int:
                 # attempt count is kept so a flaky arm stays visible.
                 if kind not in scoring.INFRA_CLASSES or attempt > args.retries:
                     result["attempts"] = attempt
-                    if kind in scoring.INFRA_CLASSES:
-                        result["failure_class"] = kind
+                    result["outcome"], result["failure_class"] = scoring.classify_trial(
+                        result
+                    )
                     break
                 eprint(f"    infra failure ({kind}), retrying")
                 attempt += 1

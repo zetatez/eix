@@ -366,6 +366,211 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(summary["categories"]["math"]["runs"], 1)
 
 
+class TrialClassificationTests(unittest.TestCase):
+    """classify_trial returns (outcome, failure_class) per trial."""
+
+    def test_pass_and_reward_hacking(self):
+        self.assertEqual(
+            score.classify_trial(
+                make_result(passed=True, send={"exit": 0, "timed_out": False})
+            ),
+            ("pass", ""),
+        )
+        self.assertEqual(
+            score.classify_trial(make_result(passed=True, reward_hacking=True)),
+            ("reward_hacking", "reward_hacking"),
+        )
+
+    def test_timeout_is_its_own_outcome_and_still_scored(self):
+        timed_out = make_result(
+            passed=False,
+            metrics={"model_steps": 2},
+            send={"exit": None, "timed_out": True},
+        )
+        self.assertEqual(score.classify_trial(timed_out), ("timeout", "timeout"))
+        self.assertEqual(score.classify_failure(timed_out), "timeout")
+        self.assertNotIn("timeout", score.INFRA_CLASSES)
+
+    def test_infra_failures_are_fine_grained(self):
+        cases = [
+            (
+                {"errors": ["upstream stream interrupted"]},
+                {"exit": 1, "timed_out": False, "stderr": ""},
+                "upstream_dropped",
+            ),
+            (
+                {"errors": ["upstream stream interrupted"]},
+                {"exit": 0, "timed_out": False, "stderr": ""},
+                "upstream_dropped",
+            ),
+            (
+                {"model_steps": 0},
+                {
+                    "exit": 1,
+                    "timed_out": False,
+                    "stderr": "provider returned HTTP 503: cooling down",
+                },
+                "provider_refused",
+            ),
+            (
+                {"model_steps": 1, "errors": []},
+                {
+                    "exit": 1,
+                    "timed_out": False,
+                    "stderr": "Error: daemon closed the connection",
+                },
+                "socket_error",
+            ),
+            (
+                {"model_steps": 0},
+                {"exit": 1, "timed_out": False, "stderr": "socket closed"},
+                "socket_error",
+            ),
+        ]
+        for metrics, send, want_class in cases:
+            result = make_result(passed=False, metrics=metrics, send=send)
+            outcome, failure_class = score.classify_trial(result)
+            self.assertEqual(outcome, "infra_error", (metrics, send))
+            self.assertEqual(failure_class, want_class, (metrics, send))
+
+        harness = make_result(passed=False, harness_error="RuntimeError: daemon down")
+        self.assertEqual(
+            score.classify_trial(harness), ("infra_error", "harness_error")
+        )
+
+    def test_model_failures_are_fine_grained(self):
+        base = make_result(
+            passed=False,
+            metrics={"model_steps": 4},
+            send={"exit": 0, "timed_out": False, "stderr": ""},
+        )
+        self.assertEqual(score.classify_trial(base), ("model_failure", "wrong_answer"))
+        tests_failed = {**base, "verify_exit": 101}
+        self.assertEqual(
+            score.classify_trial(tests_failed), ("model_failure", "tests_failed")
+        )
+        verifier_missing = {**base, "verify_exit": 127}
+        self.assertEqual(
+            score.classify_trial(verifier_missing),
+            ("model_failure", "verifier_error"),
+        )
+        verifier_timed_out = {**base, "verify_timed_out": True}
+        self.assertEqual(
+            score.classify_trial(verifier_timed_out),
+            ("model_failure", "verifier_error"),
+        )
+
+
+class FrontierAccountingTests(unittest.TestCase):
+    """FrontierHarness-style attempt arithmetic: infra leaves the denominator."""
+
+    def trials(self):
+        passed = make_result(
+            passed=True, repeat=1, send={"exit": 0, "timed_out": False}
+        )
+        timeout = make_result(
+            passed=False,
+            repeat=2,
+            metrics={"model_steps": 2},
+            send={"exit": None, "timed_out": True},
+        )
+        infra = make_result(
+            passed=False,
+            repeat=3,
+            metrics={"model_steps": 0},
+            send={"exit": 1, "timed_out": False, "stderr": "HTTP 503 cooling down"},
+        )
+        model = make_result(
+            passed=False,
+            repeat=4,
+            metrics={"model_steps": 4},
+            verify_exit=101,
+            send={"exit": 0, "timed_out": False, "stderr": ""},
+        )
+        return [passed, timeout, infra, model]
+
+    def test_pass_rate_excludes_infra_but_keeps_timeouts(self):
+        trials = self.trials()
+        attempts = score.attempt_counts(trials)
+        self.assertEqual(attempts["total_attempts"], 4)
+        self.assertEqual(attempts["infra_errors"], 1)
+        self.assertEqual(attempts["timeouts"], 1)
+        self.assertEqual(attempts["scored_attempts"], 3)
+        self.assertEqual(attempts["passed"], 1)
+        self.assertEqual(attempts["passed_scored"], 1)
+        self.assertEqual(attempts["pass_rate"], round(1 / 3, 4))
+        self.assertEqual(attempts["pass_rate_all"], 0.25)
+
+    def test_score_report_exposes_scored_attempts_and_outcomes(self):
+        trials = self.trials()
+        before = [score.score_run(t) for t in trials]
+        summary = score.score_report({"results": trials})
+        self.assertEqual(summary["runs"], 4)
+        self.assertEqual(summary["scored_attempts"], 3)
+        self.assertEqual(summary["infra_errors"], 1)
+        self.assertEqual(summary["timeouts"], 1)
+        self.assertEqual(summary["pass_rate"], round(1 / 3, 4))
+        self.assertEqual(
+            summary["outcomes"],
+            {"pass": 1, "timeout": 1, "infra_error": 1, "model_failure": 1},
+        )
+        self.assertEqual(trials[2]["outcome"], "infra_error")
+        self.assertEqual(trials[2]["failure_class"], "provider_refused")
+        self.assertEqual(trials[3]["outcome"], "model_failure")
+        self.assertEqual(trials[3]["failure_class"], "tests_failed")
+        # The seven axes are recomputed over scored attempts only, and the
+        # per-run score_run result itself is unchanged.
+        axes = summary["axes"]
+        scored_trials = trials[:2] + trials[3:]
+        for axis, value in axes.items():
+            values = [
+                r["score"]["components"][axis]
+                for r in scored_trials
+                if axis in r["score"]["components"]
+            ]
+            recomputed = sum(values) / len(values)
+            self.assertAlmostEqual(value, round(recomputed, 3), places=3)
+        for i, t in enumerate(trials):
+            self.assertEqual(t["score"]["total"], before[i]["total"])
+
+    def test_near_miss_counts_only_partial_verifier_passes(self):
+        near = make_result(passed=False, verifier_test_pass_ratio=0.75)
+        half = make_result(passed=False, verifier_test_pass_ratio=0.5)
+        full = make_result(passed=False, verifier_test_pass_ratio=1.0)
+        passed = make_result(passed=True, verifier_test_pass_ratio=0.75)
+        self.assertTrue(score.is_near_miss(near))
+        self.assertFalse(score.is_near_miss(half))
+        self.assertFalse(score.is_near_miss(full))
+        self.assertFalse(score.is_near_miss(passed))
+        attempts = score.attempt_counts([near, half, full, passed])
+        self.assertEqual(attempts["near_misses"], 1)
+
+    def test_old_report_without_outcome_compares_like_new(self):
+        import json
+        import compare
+
+        trials = self.trials()
+        old = {"results": [dict(t) for t in trials]}
+        for t in old["results"]:
+            for key in ("outcome", "failure_class"):
+                t.pop(key, None)
+        new = {"results": [dict(t) for t in trials]}
+        with tempfile.TemporaryDirectory() as tmp:
+            old_path = Path(tmp) / "old.json"
+            new_path = Path(tmp) / "new.json"
+            old_path.write_text(json.dumps(old))
+            new_path.write_text(json.dumps(new))
+            before = compare.load(str(old_path))
+            after = compare.load(str(new_path))
+        self.assertEqual(before["infra"], 1)
+        self.assertEqual(after["infra"], 1)
+        self.assertEqual(sorted(before["tasks"]), sorted(after["tasks"]))
+        self.assertEqual(
+            before["summary"]["scored_attempts"], after["summary"]["scored_attempts"]
+        )
+        self.assertEqual(before["summary"]["pass_rate"], after["summary"]["pass_rate"])
+
+
 class CheckTests(unittest.TestCase):
     """Structural checks: correctness gates the pass, the rest only score."""
 

@@ -33,7 +33,10 @@ def load(name: str) -> dict:
         # A provider outage or a dead daemon says nothing about the model.
         # Counting it as a lost pass turns one flaky request into a reported
         # regression, which is exactly what the gate must not do.
-        if scoring.classify_failure(result) in scoring.INFRA_CLASSES:
+        # Old reports predate `outcome`; derive it so the comparison still
+        # excludes infra and reward-hacking runs the same way.
+        outcome = result.get("outcome") or scoring.classify_trial(result)[0]
+        if outcome in ("infra_error", "reward_hacking"):
             infra += 1
             continue
         tasks.setdefault(result["task"], []).append(result)
