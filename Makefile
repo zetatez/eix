@@ -6,6 +6,7 @@
 #   make dist-glibc       build in a glibc-old container, then package
 #   make compat           smoke-test the release binaries on supported distros
 #   make test             all workspace tests
+#   make eval             eval entry: selftest -> offline smoke -> real (RUN_EVAL=1) -> doctor
 #   make run ARGS=doctor  run eix with arguments
 #   make run-desktop      run the desktop client (requires a display)
 #   make install          optimized build, then install to ~/.local/bin
@@ -167,7 +168,12 @@ unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 .PHONY: help build build-install build-release build-glibc test run build-desktop run-desktop \
 	install-desktop deps install release package android-packaging-guard \
 	package-arch package-deb package-rpm package-darwin package-tar \
+	eval eval-selftest eval-offline eval-real eval-doctor eval-verify \
 	compat compat-glibc dist dist-linux dist-glibc clean
+# eval entry: selftest (no network) -> offline smoke -> real (RUN_EVAL=1) -> doctor.
+PYTHON ?= python3
+RUN_EVAL ?=
+EVAL_TASKS ?=
 
 # Every packaging path installs eix-desktop, so a package built on an Android
 # host would either fail late or ship two binaries while claiming three. Refuse
@@ -208,6 +214,54 @@ build-install: ## Build the install binaries (eix + eixd + eix-desktop)
 
 test: ## Run all workspace tests
 	$(CARGO) test --workspace $(if $(ANDROID_HOST),--exclude eix-desktop)
+
+eval: ## Eval entry: selftest -> offline smoke -> real (RUN_EVAL=1) -> doctor
+	@$(MAKE) --no-print-directory eval-selftest
+	@$(MAKE) --no-print-directory eval-offline
+	@if [ -n '$(RUN_EVAL)' ]; then \
+		$(MAKE) --no-print-directory eval-real; \
+	else \
+		printf 'eval: skip real eval (set RUN_EVAL=1 to run it; needs provider credentials and binaries)\n'; \
+	fi
+	@$(MAKE) --no-print-directory eval-doctor
+
+eval-selftest: ## Eval selftest: harness unit tests, reference solutions, task metadata
+	@$(PYTHON) evals/agent/test_score.py
+	@$(PYTHON) evals/agent/test_tasks.py
+	@if [ -f evals/agent/test_verify_references.py ]; then \
+		$(PYTHON) evals/agent/test_verify_references.py; \
+	else \
+		printf 'eval-selftest: skip test_verify_references.py (missing)\n'; \
+	fi
+	@if [ -f evals/agent/verify_references.py ]; then \
+		$(PYTHON) evals/agent/verify_references.py $(if $(strip $(EVAL_TASKS)),--tasks '$(EVAL_TASKS)'); \
+	else \
+		printf 'eval-selftest: skip verify_references.py (missing)\n'; \
+	fi
+
+eval-offline: ## Eval offline smoke (offline_eval.py if present)
+	@if [ -f evals/agent/offline_eval.py ]; then \
+		$(PYTHON) evals/agent/offline_eval.py; \
+	else \
+		printf 'eval-offline: skip offline_eval.py (missing)\n'; \
+	fi
+
+eval-real: ## Eval real run (needs provider credentials; RUN_EVAL=1)
+	@if [ -f evals/agent/run_eval.py ]; then \
+		$(PYTHON) evals/agent/run_eval.py $(if $(EVAL_TASKS),--tasks '$(EVAL_TASKS)'); \
+	else \
+		printf 'eval-real: skip run_eval.py (missing)\n'; \
+	fi
+
+eval-doctor: ## Eval diagnostics: eix doctor (if installed)
+	@if command -v eix >/dev/null 2>&1; then \
+		eix doctor; \
+	else \
+		printf 'eval-doctor: skip eix doctor (eix not on PATH)\n'; \
+	fi
+
+eval-verify: ## Eval reference solutions (verify_references.py)
+	@$(PYTHON) evals/agent/verify_references.py $(if $(strip $(EVAL_TASKS)),--tasks '$(EVAL_TASKS)')
 
 run: ## Run the eix TUI (ARGS="..." for CLI flags)
 	$(CARGO) run -p eix-tui --bin eix -- $(ARGS)
