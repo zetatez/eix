@@ -1466,6 +1466,10 @@ fn append_tail(
 pub struct QueuedPrompt {
     pub text: String,
     pub cancelled: bool,
+    /// Accepted by the daemon's queue while a turn was running. It renders like
+    /// any other parked prompt, but is display-only: the local queue never
+    /// flushes it, and the `UserMessage` the daemon records removes it.
+    pub accepted: bool,
 }
 
 /// One collected block plus the event sequence that last changed it. The

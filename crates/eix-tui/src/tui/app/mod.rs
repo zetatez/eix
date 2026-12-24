@@ -3174,8 +3174,10 @@ pub struct App {
     /// every Ctrl-J/Ctrl-K.
     history_entries: Option<(String, u64, Rc<Vec<String>>)>,
     /// Prompts submitted while their session was busy, keyed by session id.
-    /// `tick` drains one at a time as sessions go idle. Entries a cancel
-    /// discarded stay here struck through until the next turn clears them.
+    /// Locally buffered entries are drained one at a time by `tick`; entries
+    /// the daemon already accepted are display-only until their `UserMessage`
+    /// lands. Entries a cancel discarded stay here struck through until the
+    /// next turn clears them.
     queues: HashMap<String, Vec<transcript::QueuedPrompt>>,
     /// Interrupted turns noticed while attaching. `tick` continues them one at
     /// a time once no other submit is in flight.
@@ -3188,6 +3190,10 @@ pub struct App {
     queued_inflight: Option<(String, String)>,
     /// Session whose prompt submit is currently in flight (if any).
     submitting_session: Option<String>,
+    /// Session id and last event sequence before its prompt was submitted.
+    /// Lets `submitted` tell whether the daemon already appended the
+    /// `UserMessage`, even if that notification beat the RPC response.
+    submitting_seq: Option<(String, u64)>,
     /// Selected row in the `/` command menu.
     command_cursor: usize,
     /// Last `/cd` prefix seen by the keyboard handler. When it changes, the

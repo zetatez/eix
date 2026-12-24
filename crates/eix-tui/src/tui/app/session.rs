@@ -590,6 +590,13 @@ impl App {
         self.clear_cancelled(session_id);
         self.submitting = true;
         self.submitting_session = Some(session_id.to_string());
+        let baseline = self
+            .views
+            .iter()
+            .find(|view| view.session.id == session_id)
+            .and_then(|view| view.events.iter().map(|event| event.seq).max())
+            .unwrap_or(0);
+        self.submitting_seq = Some((session_id.to_string(), baseline));
         self.error = None;
         if from_prompt {
             self.pending_prompt = Some(text.to_string());
@@ -619,6 +626,7 @@ impl App {
         queue.push(transcript::QueuedPrompt {
             text: text.to_string(),
             cancelled: false,
+            accepted: false,
         });
         let pending = queue.iter().filter(|prompt| !prompt.cancelled).count();
         let insert = self.input.mode() == Mode::Insert;
@@ -636,6 +644,67 @@ impl App {
         self.status = format!("queued · {pending} prompt(s) waiting");
     }
 
+    /// Show a prompt the daemon accepted into its steering queue. Rows already
+    /// accepted stay ahead of local prompts still waiting for their submit.
+    pub(super) fn accept_queued_prompt(&mut self, session_id: &str, text: &str) {
+        let queue = self.queues.entry(session_id.to_string()).or_default();
+        let index = queue
+            .iter()
+            .position(|prompt| !prompt.accepted)
+            .unwrap_or(queue.len());
+        queue.insert(
+            index,
+            transcript::QueuedPrompt {
+                text: text.to_string(),
+                cancelled: false,
+                accepted: true,
+            },
+        );
+    }
+
+    /// A user message landed in the transcript, so its daemon-accepted queued
+    /// row has been delivered and should no longer sit under the live turn.
+    /// Locally buffered rows stay put until their own submit settles.
+    pub(super) fn resolve_queued_prompt(&mut self, session_id: &str, text: &str) {
+        let text = text.trim();
+        let Some(queue) = self.queues.get_mut(session_id) else {
+            return;
+        };
+        if let Some(index) = queue
+            .iter()
+            .position(|prompt| prompt.accepted && prompt.text.trim() == text)
+        {
+            queue.remove(index);
+        }
+        if queue.is_empty() {
+            self.queues.remove(session_id);
+        }
+    }
+
+    /// The daemon reported a queued prompt failed to start. Drop the oldest
+    /// accepted row so it does not linger as if it were still pending.
+    pub(super) fn fail_queued_prompt(&mut self, session_id: &str) {
+        let Some(queue) = self.queues.get_mut(session_id) else {
+            return;
+        };
+        if let Some(index) = queue.iter().position(|prompt| prompt.accepted) {
+            queue.remove(index);
+        }
+        if queue.is_empty() {
+            self.queues.remove(session_id);
+        }
+    }
+
+    /// Cancelling a session drops the daemon queue; strike its accepted rows
+    /// through until the next turn replaces them.
+    pub(super) fn cancel_accepted_prompts(&mut self, session_id: &str) {
+        if let Some(queue) = self.queues.get_mut(session_id) {
+            for prompt in queue.iter_mut().filter(|prompt| prompt.accepted) {
+                prompt.cancelled = true;
+            }
+        }
+    }
+
     /// Drain at most one buffered prompt once no other submit is in flight. It
     /// is sent even while its session is running, where the daemon steers the
     /// active turn with it; entries a cancel discarded are skipped for good.
@@ -646,16 +715,20 @@ impl App {
         let Some(session_id) = self
             .queues
             .iter()
-            .find(|(_, queue)| queue.iter().any(|prompt| !prompt.cancelled))
+            .find(|(_, queue)| {
+                queue
+                    .iter()
+                    .any(|prompt| !prompt.cancelled && !prompt.accepted)
+            })
             .map(|(id, _)| id.clone())
         else {
             return;
         };
-        let Some(index) = self
-            .queues
-            .get(&session_id)
-            .and_then(|queue| queue.iter().position(|prompt| !prompt.cancelled))
-        else {
+        let Some(index) = self.queues.get(&session_id).and_then(|queue| {
+            queue
+                .iter()
+                .position(|prompt| !prompt.cancelled && !prompt.accepted)
+        }) else {
             return;
         };
         let Some(queue) = self.queues.get_mut(&session_id) else {
@@ -678,6 +751,11 @@ impl App {
     pub(super) fn take_queued(&mut self, session_id: &str, index: usize) -> Option<(String, bool)> {
         let queue = self.queues.get_mut(session_id)?;
         let prompt = queue.get(index)?;
+        // A prompt already accepted by the daemon cannot be recalled by
+        // deleting a local row: the daemon would still run it.
+        if prompt.accepted {
+            return None;
+        }
         let prompt = (prompt.text.clone(), prompt.cancelled);
         queue.remove(index);
         if queue.is_empty() {
@@ -718,6 +796,7 @@ impl App {
                     transcript::QueuedPrompt {
                         text,
                         cancelled: true,
+                        accepted: false,
                     },
                 );
             dropped += 1;

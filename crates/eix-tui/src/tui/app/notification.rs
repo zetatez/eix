@@ -305,6 +305,9 @@ impl App {
                 // integration). Without this the pane would keep showing the
                 // queued status forever.
                 if let Ok(failed) = serde_json::from_value::<PromptFailed>(notification.params) {
+                    // The daemon drops the oldest queued prompt it could not
+                    // start; mirror that in the rows shown under the turn.
+                    self.fail_queued_prompt(&failed.session_id);
                     let message = if failed.error.is_empty() {
                         "queued prompt failed to start".to_string()
                     } else {
@@ -334,6 +337,7 @@ impl App {
                 if let Ok(cancelled) =
                     serde_json::from_value::<PromptCancelled>(notification.params)
                 {
+                    self.cancel_accepted_prompts(&cancelled.session_id);
                     let focused = self
                         .views
                         .iter()
@@ -499,6 +503,13 @@ impl App {
                     };
                     if let Some(card_id) = resolved_card {
                         self.dismiss_inbox_card(&card_id);
+                    }
+                    if event.kind == EventKind::UserMessage {
+                        if let Ok(payload) =
+                            serde_json::from_value::<UserMessagePayload>(event.payload.clone())
+                        {
+                            self.resolve_queued_prompt(&id, &payload.text);
+                        }
                     }
                     let Some(view) = self.views.iter_mut().find(|view| view.session.id == id)
                     else {

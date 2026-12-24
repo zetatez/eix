@@ -1324,6 +1324,141 @@ fn submitting_while_busy_steers_the_running_turn_immediately() {
 }
 
 #[test]
+fn a_prompt_accepted_while_busy_shows_as_queued_until_its_user_message_lands() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("next prompt");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    while rx.try_recv().is_ok() {}
+
+    app.handle_event(
+        Event::Submitted(SubmitResult {
+            session: app.views[0].session.clone(),
+            turn_id: String::new(),
+            queued: true,
+        }),
+        &tx,
+    );
+
+    assert_eq!(app.queue_len("s1"), 1, "accepted prompt is shown queued");
+    let rendered = render_text(&mut app, 80, 24);
+    assert!(rendered.contains("queued"), "{rendered}");
+    assert!(rendered.contains("next prompt"), "{rendered}");
+
+    // The display-only accepted row must not be re-submitted by the local queue.
+    app.tick(&tx);
+    while let Ok(command) = rx.try_recv() {
+        assert!(!matches!(command, Command::Submit { .. }));
+    }
+
+    // Once the daemon folds it in, the stored user message replaces the row.
+    let event = SessionEvent::new(
+        "s1",
+        1,
+        EventKind::UserMessage,
+        serde_json::json!({"text": "next prompt"}),
+    );
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(event).unwrap(),
+        )),
+        &tx,
+    );
+    assert_eq!(app.queue_len("s1"), 0, "steered row leaves the queue");
+    assert!(!app.queues.contains_key("s1"), "empty queue is removed");
+}
+
+#[test]
+fn a_user_message_that_beats_the_queued_submit_response_leaves_no_stale_row() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("next prompt");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    while rx.try_recv().is_ok() {}
+
+    let event = SessionEvent::new(
+        "s1",
+        1,
+        EventKind::UserMessage,
+        serde_json::json!({"text": "next prompt"}),
+    );
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(event).unwrap(),
+        )),
+        &tx,
+    );
+    app.handle_event(
+        Event::Submitted(SubmitResult {
+            session: app.views[0].session.clone(),
+            turn_id: String::new(),
+            queued: true,
+        }),
+        &tx,
+    );
+
+    assert!(
+        app.queues.get("s1").is_none_or(Vec::is_empty),
+        "the already-delivered user message owns the prompt"
+    );
+}
+
+#[test]
+fn daemon_accepted_prompts_keep_their_place_while_local_queue_drains() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.views[0].session.status = SessionStatus::Running;
+    app.accept_queued_prompt("s1", "daemon one");
+    app.enqueue("s1".into(), "local one", &tx);
+    app.enqueue("s1".into(), "local two", &tx);
+    while rx.try_recv().is_ok() {}
+
+    // Only the locally buffered prompt is sent; the daemon already owns its
+    // accepted row.
+    app.flush_queues(&tx);
+    let sent = rx.try_recv().expect("local prompt submitted");
+    assert!(
+        matches!(sent, Command::Submit { ref text, .. } if text == "local one"),
+        "expected the local prompt to be sent"
+    );
+
+    app.submitted(SubmitResult {
+        session: app.views[0].session.clone(),
+        turn_id: String::new(),
+        queued: true,
+    });
+    let texts = |app: &App| -> Vec<String> {
+        app.queues["s1"]
+            .iter()
+            .map(|prompt| prompt.text.clone())
+            .collect()
+    };
+    assert_eq!(texts(&app), vec!["daemon one", "local one", "local two"]);
+
+    // A daemon failure drops the oldest accepted prompt, leaving the rest.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "prompt.failed",
+            serde_json::json!({"session_id": "s1", "error": "bad image"}),
+        )),
+        &tx,
+    );
+    assert_eq!(texts(&app), vec!["local one", "local two"]);
+}
+
+#[test]
 fn prompts_typed_during_an_inflight_submit_buffer_then_steer_while_busy() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);

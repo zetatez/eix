@@ -164,6 +164,7 @@ impl App {
             resumed_sessions: HashSet::new(),
             queued_inflight: None,
             submitting_session: None,
+            submitting_seq: None,
             command_cursor: 0,
             cd_prefix_snapshot: None,
             // Custom commands are loaded once by `set_compat` at startup.
@@ -612,6 +613,15 @@ impl App {
         // are shown for information only: the daemon starts them itself, so
         // re-submitting them here would run each prompt twice.
         let queued = attached.queued.len();
+        if let Some(queue) = self.queues.get_mut(&session_id) {
+            queue.retain(|prompt| !prompt.accepted);
+            if queue.is_empty() {
+                self.queues.remove(&session_id);
+            }
+        }
+        for text in &attached.queued {
+            self.accept_queued_prompt(&session_id, text);
+        }
         let mut view = SessionView::new(attached.session, attached.events);
         view.history_has_more = has_more;
 
@@ -699,13 +709,23 @@ impl App {
         self.inflight_images.clear();
         self.submitting = false;
         self.submitting_session = None;
-        self.queued_inflight = None;
-        self.reset_history();
-        if let Some(prompt) = self.pending_prompt.take() {
-            if self.input.text() == prompt {
+        let baseline = self
+            .submitting_seq
+            .take()
+            .filter(|(id, _)| id == &submitted.session.id)
+            .map(|(_, seq)| seq);
+        let pending = self.pending_prompt.take();
+        if let Some(prompt) = &pending {
+            if self.input.text() == *prompt {
                 self.input.clear();
             }
         }
+        let inflight = self
+            .queued_inflight
+            .take()
+            .filter(|(id, _)| id == &submitted.session.id)
+            .map(|(_, text)| text);
+        self.reset_history();
         self.upsert_session(submitted.session.clone(), false);
         if let Some(view) = self
             .views
@@ -735,6 +755,30 @@ impl App {
                 }
                 view.folds.remove(&FoldId::Live);
                 self.status = "running".into();
+            }
+        }
+        if submitted.queued {
+            if let Some(text) = pending.or(inflight) {
+                // A fast steer can append the UserMessage before this response
+                // arrives; do not put a stale queued row under that message.
+                let landed = baseline.is_some_and(|before| {
+                    self.views
+                        .iter()
+                        .find(|view| view.session.id == submitted.session.id)
+                        .is_some_and(|view| {
+                            view.events.iter().any(|event| {
+                                event.seq > before
+                                    && event.kind == EventKind::UserMessage
+                                    && serde_json::from_value::<UserMessagePayload>(
+                                        event.payload.clone(),
+                                    )
+                                    .is_ok_and(|payload| payload.text.trim() == text.trim())
+                            })
+                        })
+                });
+                if !landed {
+                    self.accept_queued_prompt(&submitted.session.id, &text);
+                }
             }
         }
         self.error = None;

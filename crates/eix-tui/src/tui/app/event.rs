@@ -2050,6 +2050,7 @@ impl App {
                     "submit" => {
                         self.submitting = false;
                         self.submitting_session = None;
+                        self.submitting_seq = None;
                         self.pending_prompt = None;
                         self.pending_images = std::mem::take(&mut self.inflight_images);
                         if let Some((session_id, text)) = self.queued_inflight.take() {
@@ -2061,6 +2062,7 @@ impl App {
                                 transcript::QueuedPrompt {
                                     text,
                                     cancelled: false,
+                                    accepted: false,
                                 },
                             );
                         } else if let Some((session_id, draft)) = self.pending_draft.take() {

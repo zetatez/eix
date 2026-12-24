@@ -789,6 +789,58 @@ fn an_interrupted_turn_resumes_after_attach() {
 }
 
 #[test]
+fn attached_daemon_queued_prompts_render_but_are_not_resubmitted() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut session = Session::new("s1", "one", "/tmp");
+    session.status = SessionStatus::Running;
+    app.sessions = vec![session.clone()];
+    app.pending_attach = Some(PendingAttach {
+        session_id: "s1".into(),
+        slot: AttachSlot::New,
+    });
+    app.handle_event(
+        Event::Attached(AttachResult {
+            session,
+            events: Vec::new(),
+            has_more: false,
+            queued: vec!["later".into(), "then".into()],
+            goal: None,
+        }),
+        &tx,
+    );
+    while rx.try_recv().is_ok() {}
+
+    assert_eq!(app.queue_len("s1"), 2);
+    let rendered = render_text(&mut app, 80, 24);
+    assert!(rendered.contains("queued"), "{rendered}");
+    assert!(rendered.contains("later"), "{rendered}");
+    assert!(rendered.contains("then"), "{rendered}");
+
+    // Reconnecting must not send prompts the daemon already owns.
+    app.tick(&tx);
+    while let Ok(command) = rx.try_recv() {
+        assert!(!matches!(command, Command::Submit { .. }));
+    }
+
+    let event = SessionEvent::new(
+        "s1",
+        1,
+        EventKind::UserMessage,
+        serde_json::json!({"text": "later"}),
+    );
+    app.notification(
+        eix_core::Notification::new("session.event", serde_json::to_value(event).unwrap()),
+        &tx,
+    );
+    assert_eq!(app.queue_len("s1"), 1);
+    assert_eq!(
+        app.queues["s1"].first().map(|prompt| prompt.text.as_str()),
+        Some("then")
+    );
+}
+
+#[test]
 fn startup_resumes_every_paused_session() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
@@ -1691,6 +1743,7 @@ fn the_queued_fingerprint_tracks_only_real_changes() {
     let prompt = |text: &str, cancelled: bool| crate::tui::transcript::QueuedPrompt {
         text: text.to_string(),
         cancelled,
+        accepted: false,
     };
 
     // Same content, separately built: the tail key must not churn.
@@ -1725,6 +1778,7 @@ fn an_unchanged_queue_does_not_rebuild_the_tail() {
     let queued = vec![crate::tui::transcript::QueuedPrompt {
         text: "later".into(),
         cancelled: false,
+        accepted: false,
     }];
 
     app.views[0].ensure_tail(40, 10, app.theme, 0, &queued);
@@ -1735,6 +1789,7 @@ fn an_unchanged_queue_does_not_rebuild_the_tail() {
     let again = vec![crate::tui::transcript::QueuedPrompt {
         text: "later".into(),
         cancelled: false,
+        accepted: false,
     }];
     app.views[0].ensure_tail(40, 10, app.theme, 0, &again);
     assert_eq!(
