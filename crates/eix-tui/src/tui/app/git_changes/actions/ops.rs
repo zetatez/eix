@@ -1,6 +1,23 @@
 use super::*;
 
 impl App {
+    /// Start a write with follow-up commands that run only when it succeeds.
+    /// Nothing is armed when git is already busy: the running op owns the live
+    /// queue, and a refused second op must not leave commands behind it.
+    pub(in crate::tui::app) fn run_git_changes_op_queued(
+        &mut self,
+        cwd: std::path::PathBuf,
+        args: Vec<String>,
+        then: Vec<Vec<String>>,
+    ) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running: wait for it, then retry".into();
+            return;
+        }
+        self.git_changes.queued_ops = then;
+        self.run_git_changes_op(cwd, args);
+    }
+
     /// Same as [`App::run_git_changes_op`], with a patch on stdin: `git apply`
     /// reads the hunk to stage from there instead of a file on disk.
     pub(in crate::tui::app) fn run_git_changes_op_with_stdin(
@@ -413,6 +430,10 @@ impl App {
     }
 
     pub(in crate::tui::app) fn push_current_branch(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
         let Some(head) = self.git_changes.branch.head.clone() else {
             self.status = "detached HEAD: nothing to push".into();
             return;
@@ -445,11 +466,20 @@ impl App {
     }
 
     pub(in crate::tui::app) fn ask_confirm(&mut self, summary: String, args: Vec<String>) {
+        self.ask_confirm_with_then(summary, args, Vec::new());
+    }
+
+    pub(in crate::tui::app) fn ask_confirm_with_then(
+        &mut self,
+        summary: String,
+        args: Vec<String>,
+        then: Vec<Vec<String>>,
+    ) {
         self.status = format!("{summary} · Enter confirms · Esc cancels");
         self.git_changes.confirm = Some(GitChangesConfirm {
             summary,
             args,
-            then: Vec::new(),
+            then,
         });
     }
 
@@ -644,10 +674,11 @@ impl App {
                     self.status = "no repository: nothing ran".into();
                     return;
                 };
-                self.git_changes.queued_ops = then;
                 match summary {
-                    Some(summary) => self.ask_confirm(summary, args),
-                    None => self.run_git_changes_op(cwd, args),
+                    // The follow-ups ride in the confirmation, not in the live
+                    // queue: cancelling must not leave them armed for a later op.
+                    Some(summary) => self.ask_confirm_with_then(summary, args, then),
+                    None => self.run_git_changes_op_queued(cwd, args, then),
                 }
             }
             GitChangesMenuAction::DiscardSelection { unstaged_only } => {
@@ -976,13 +1007,20 @@ impl App {
             );
             return;
         }
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            self.status = "no repository: nothing ran".into();
+            return;
+        };
         let update = if row.current {
             vec!["merge".into(), "--ff-only".into(), upstream]
         } else {
             vec!["branch".into(), "-f".into(), row.name.clone(), upstream]
         };
-        self.git_changes.queued_ops = vec![update];
-        self.git_changes_remote_op(&["fetch", "--all", "--prune"]);
+        self.run_git_changes_op_queued(
+            cwd,
+            vec!["fetch".into(), "--all".into(), "--prune".into()],
+            vec![update],
+        );
     }
 
     /// `u` on a branch: lazygit's upstream menu.
@@ -1184,22 +1222,38 @@ impl App {
         if std::thread::Builder::new()
             .name("eix-git-edit-commit".into())
             .spawn(move || {
+                // Match the todo line by full-hash prefix rather than by the
+                // scan's abbreviation: git may print a different length in
+                // the todo, and the rest of the line must survive the edit.
+                let script = std::env::temp_dir().join(format!(
+                    "eix-edit-commit-{}-{}.sh",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|time| time.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let script_body = format!(
+                    "awk -v full='{}' '\n$1 == \"pick\" && $2 != \"\" && index(full, $2) == 1 {{ sub(/^pick/, \"edit\") }}\n{{ print }}\n' \"$1\" > \"$1.eix-edit\" && mv \"$1.eix-edit\" \"$1\"\n",
+                    row.hash
+                );
+                let setup = std::fs::write(&script, script_body);
                 // A rebase rewrites the branch, so it can take a moment on a
                 // long history; keep the wait off the UI thread.
-                let mut command = std::process::Command::new("git");
-                command.current_dir(&cwd).args(["rebase", "--interactive"]);
-                match git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)]) {
-                    Some(base) => command.arg(base.trim()),
-                    None => command.arg("--root"),
-                };
-                command
-                    .env(
-                        "GIT_SEQUENCE_EDITOR",
-                        format!("sed -i -e 's/^pick {short} /edit {short} /'"),
-                    )
-                    .env("GIT_EDITOR", "true")
-                    .stdin(std::process::Stdio::null());
-                let result = match command.output() {
+                let output = setup.and_then(|()| {
+                    let mut command = std::process::Command::new("git");
+                    command.current_dir(&cwd).args(["rebase", "--interactive"]);
+                    match git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)])
+                    {
+                        Some(base) => command.arg(base.trim()),
+                        None => command.arg("--root"),
+                    };
+                    command.env("GIT_SEQUENCE_EDITOR", format!("sh {}", shell_quote_path(&script)));
+                    command.env("GIT_EDITOR", "true").stdin(std::process::Stdio::null());
+                    command.output()
+                });
+                let _ = std::fs::remove_file(&script);
+                let result = match output {
                     Ok(output) if output.status.success() => OpResult {
                         ok: true,
                         summary: format!("stopped at {short}: amend it, then rebase --continue"),

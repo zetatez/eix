@@ -77,6 +77,9 @@ impl App {
         let panel = self.git_changes.band[section.index()];
         self.git_changes.panel = panel;
         self.git_changes.range_anchor = None;
+        // A line cursor or commit reader belongs to the panel that opened it.
+        self.git_changes.stage_view = None;
+        self.git_changes.commit_view = None;
         self.git_changes.preview_due = None;
         self.restore_git_changes_row();
         self.status = format!(
@@ -585,10 +588,10 @@ impl App {
                     "--theirs"
                 };
                 // The checkout picks the side; the queued add marks it resolved.
-                self.git_changes.queued_ops = vec![vec!["add".into(), "--".into(), path.clone()]];
-                self.run_git_changes_op(
+                self.run_git_changes_op_queued(
                     cwd,
-                    vec!["checkout".into(), side.into(), "--".into(), path],
+                    vec!["checkout".into(), side.into(), "--".into(), path.clone()],
+                    vec![vec!["add".into(), "--".into(), path]],
                 );
             }
             MergeResolution::Union => match union_merge(&cwd, &path) {
@@ -597,8 +600,11 @@ impl App {
                         self.status = format!("cannot write {path}: {err}");
                         return;
                     }
-                    self.git_changes.queued_ops.clear();
-                    self.run_git_changes_op(cwd, vec!["add".into(), "--".into(), path]);
+                    self.run_git_changes_op_queued(
+                        cwd,
+                        vec!["add".into(), "--".into(), path],
+                        Vec::new(),
+                    );
                 }
                 Err(err) => self.status = format!("cannot merge {path}: {err}"),
             },
@@ -1080,8 +1086,11 @@ impl App {
                 }
                 // The branch keeps the commits, the current one steps back to
                 // where they started, so a move is a branch plus a rewind.
-                self.git_changes.queued_ops = vec![vec!["reset".into(), "--hard".into(), parent]];
-                self.run_git_changes_op(cwd, vec!["branch".into(), message]);
+                self.run_git_changes_op_queued(
+                    cwd,
+                    vec!["branch".into(), message],
+                    vec![vec!["reset".into(), "--hard".into(), parent]],
+                );
                 return;
             }
             GitChangesInputKind::PushTag => {
@@ -1209,8 +1218,7 @@ impl App {
         let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
-        self.git_changes.queued_ops = confirm.then;
-        self.run_git_changes_op(cwd, confirm.args);
+        self.run_git_changes_op_queued(cwd, confirm.args, confirm.then);
     }
 
     /// Run a git command on a scratch thread and report the result on the next

@@ -161,7 +161,8 @@ impl App {
             KeyCode::Char(',') if !ctrl => self.page_panel(-1),
             KeyCode::Char('.') if !ctrl => self.page_panel(1),
             KeyCode::Char('<') | KeyCode::Home if !ctrl => self.jump_panel(false),
-            KeyCode::Char('>') | KeyCode::End => self.jump_panel(true),
+            KeyCode::Char('>') if !ctrl => self.jump_panel(true),
+            KeyCode::End if !ctrl => self.jump_panel(true),
             KeyCode::Char(']') if !ctrl => {
                 let panel = self.git_changes.panel.next(1);
                 self.select_panel(panel);
@@ -195,7 +196,7 @@ impl App {
             // `?` lists the keys of the focused panel plus the shared ones, in
             // the same scrollable overlay as a diff, so it can be read without
             // leaving the panel.
-            KeyCode::Char('?') => self.open_git_changes_help(tx),
+            KeyCode::Char('?') if !ctrl => self.open_git_changes_help(tx),
             // The line cursor owns the keys while it is open: `j`/`k` move the
             // line, not the file list behind it.
             // `Enter` on a file hands the panes a line cursor over its diff;
@@ -355,7 +356,7 @@ impl App {
             KeyCode::Char('N') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
                 self.worktree_in_new_session(tx)
             }
-            // `m` merges the branch under the cursor into the checked-out one.
+            // `M` merges the branch under the cursor into the checked-out one.
             KeyCode::Char('M') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.merge_selected_branch()
             }
@@ -510,13 +511,15 @@ impl App {
             KeyCode::Char('F') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.force_checkout_selected_branch()
             }
-            KeyCode::Char('F') => self.git_changes_remote_op(&["fetch", "--all", "--prune"]),
+            KeyCode::Char('F') if !ctrl => {
+                self.git_changes_remote_op(&["fetch", "--all", "--prune"])
+            }
             // `P` pushes the tag under the cursor; outside the tag list it
             // pushes the checked-out branch.
             KeyCode::Char('P') if !ctrl && self.git_changes.panel == Panel::Tags => {
                 self.push_selected_tag()
             }
-            KeyCode::Char('P') => self.push_current_branch(),
+            KeyCode::Char('P') if !ctrl => self.push_current_branch(),
             // lazygit pops a stash with `g`.
             KeyCode::Char('g') if !ctrl && self.git_changes.panel == Panel::Stash => {
                 if let Some(row) = self
@@ -759,7 +762,7 @@ impl App {
             },
             Panel::Branches => {
                 let row = &self.git_changes.branch_rows[index];
-                branch_line(row, index == selected, width, theme)
+                branch_line(row, width, theme)
             }
             Panel::Commits => {
                 let row = &self.git_changes.commit_rows[index];
@@ -768,11 +771,11 @@ impl App {
                     .cherry_pick
                     .as_ref()
                     .is_some_and(|picked| picked.hash == row.hash);
-                commit_line(row, index == selected, yanked, width, theme)
+                commit_line(row, yanked, width, theme)
             }
             Panel::Stash => {
                 let row = &self.git_changes.stash_rows[index];
-                stash_line(row, index == selected, width, theme)
+                stash_line(row, width, theme)
             }
             _ => line_row_line(&self.git_changes.rows_of(panel)[index], width, theme),
         };

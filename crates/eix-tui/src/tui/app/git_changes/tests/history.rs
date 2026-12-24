@@ -1164,13 +1164,7 @@ fn copied_commit_is_cherry_picked_onto_the_checkout() {
     );
     assert!(app.status.contains("copied"));
 
-    let line = commit_line(
-        &app.git_changes.commit_rows[0],
-        false,
-        true,
-        60,
-        Theme::default(),
-    );
+    let line = commit_line(&app.git_changes.commit_rows[0], true, 60, Theme::default());
     assert!(
         line.spans[0].content.starts_with('●'),
         "the copied commit is marked in the list"
@@ -1185,7 +1179,6 @@ fn copied_commit_is_cherry_picked_onto_the_checkout() {
             ..row.clone()
         },
         false,
-        false,
         60,
         theme,
     );
@@ -1194,7 +1187,6 @@ fn copied_commit_is_cherry_picked_onto_the_checkout() {
             pushed: false,
             ..row.clone()
         },
-        false,
         false,
         60,
         theme,

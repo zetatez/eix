@@ -51,6 +51,18 @@ pub(super) struct BranchInfo {
     pub behind: u32,
 }
 
+/// Quote a path as one POSIX shell word, for commands git runs through `sh`.
+pub(super) fn shell_quote_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// A `GIT_SEQUENCE_EDITOR` value that copies our todo over git's, quoting the
+/// source so a temp directory with spaces still arrives as one path.
+pub(super) fn sequence_editor_copy(path: &Path) -> String {
+    format!("cp {}", shell_quote_path(path))
+}
+
 /// Slice selected diff lines into a patch `git apply --unidiff-zero` can stage
 /// on its own. Context lines are kept so every hunk has an unambiguous start;
 /// an unselected change splits the run, because including it would stage a line

@@ -3,6 +3,7 @@ use super::*;
 mod files;
 mod history;
 mod open;
+mod regressions;
 mod toggles;
 mod window;
 

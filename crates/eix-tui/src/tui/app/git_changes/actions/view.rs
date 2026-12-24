@@ -434,11 +434,11 @@ impl App {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_set(glyphs::border_set())
-            .border_style(Style::default().fg(composer_warn(theme)))
+            .border_style(Style::default().fg(git_changes_warn(theme)))
             .style(Style::default().bg(dialog_background(theme)))
             .title(Span::styled(
                 " confirm ",
-                Style::default().fg(composer_warn(theme)),
+                Style::default().fg(git_changes_warn(theme)),
             ))
             .title_bottom(Span::styled(
                 " Enter confirms · Esc cancels ",
@@ -718,7 +718,7 @@ impl App {
                 Style::default().fg(composer_accent(theme)),
             ))
             .title_bottom(Span::styled(
-                " j/k move · p pick · r reword · e edit · s squash · f fixup · d drop · J/K move line · Enter runs ",
+                " j/k move · p pick · r reword · e edit · s squash · f fixup · d drop · Ctrl-j/k (or J/K) move line · Enter runs ",
                 Style::default().fg(composer_muted(theme)),
             ));
         let inner = block.inner(area);
@@ -734,7 +734,7 @@ impl App {
         for (index, line) in todo.lines.iter().enumerate().skip(start).take(height) {
             let color = match line.action.as_str() {
                 "drop" => composer_danger(theme),
-                "squash" | "fixup" => composer_warn(theme),
+                "squash" | "fixup" => git_changes_warn(theme),
                 "reword" | "edit" => composer_accent(theme),
                 _ => composer_text(theme),
             };
@@ -770,7 +770,8 @@ impl App {
             };
             let last = todo.lines.len().saturating_sub(1);
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => act = Some(TodoAct::Cancel),
+                KeyCode::Esc => act = Some(TodoAct::Cancel),
+                KeyCode::Char('q') if !ctrl => act = Some(TodoAct::Cancel),
                 KeyCode::Enter => act = Some(TodoAct::Run),
                 KeyCode::Char('j') | KeyCode::Down if !ctrl => {
                     todo.cursor = (todo.cursor + 1).min(last)
@@ -778,15 +779,18 @@ impl App {
                 KeyCode::Char('k') | KeyCode::Up if !ctrl => {
                     todo.cursor = todo.cursor.saturating_sub(1)
                 }
-                // lazygit moves a line with Ctrl-j/Ctrl-k.
-                KeyCode::Char('J') if ctrl => act = Some(TodoAct::Move(1)),
-                KeyCode::Char('K') if ctrl => act = Some(TodoAct::Move(-1)),
-                KeyCode::Char('p') => act = Some(TodoAct::Set("pick")),
-                KeyCode::Char('r') => act = Some(TodoAct::Set("reword")),
-                KeyCode::Char('e') => act = Some(TodoAct::Set("edit")),
-                KeyCode::Char('s') => act = Some(TodoAct::Set("squash")),
-                KeyCode::Char('f') => act = Some(TodoAct::Set("fixup")),
-                KeyCode::Char('d') => act = Some(TodoAct::Set("drop")),
+                // lazygit moves a line with Ctrl-j/Ctrl-k; terminals send the
+                // lowercase letter with CONTROL, and Shift-J/K is the same pair.
+                KeyCode::Char('j' | 'J') if ctrl => act = Some(TodoAct::Move(1)),
+                KeyCode::Char('k' | 'K') if ctrl => act = Some(TodoAct::Move(-1)),
+                KeyCode::Char('J') if !ctrl => act = Some(TodoAct::Move(1)),
+                KeyCode::Char('K') if !ctrl => act = Some(TodoAct::Move(-1)),
+                KeyCode::Char('p') if !ctrl => act = Some(TodoAct::Set("pick")),
+                KeyCode::Char('r') if !ctrl => act = Some(TodoAct::Set("reword")),
+                KeyCode::Char('e') if !ctrl => act = Some(TodoAct::Set("edit")),
+                KeyCode::Char('s') if !ctrl => act = Some(TodoAct::Set("squash")),
+                KeyCode::Char('f') if !ctrl => act = Some(TodoAct::Set("fixup")),
+                KeyCode::Char('d') if !ctrl => act = Some(TodoAct::Set("drop")),
                 _ => {}
             }
         }
@@ -801,9 +805,11 @@ impl App {
             }
             Some(TodoAct::Move(delta)) => {
                 if let Some(todo) = self.git_changes.todo.as_mut() {
-                    let from = todo.cursor;
-                    let to =
-                        (from as isize + delta).clamp(0, todo.lines.len() as isize - 1) as usize;
+                    let Some(last) = todo.lines.len().checked_sub(1) else {
+                        return;
+                    };
+                    let from = todo.cursor.min(last);
+                    let to = (from as isize + delta).clamp(0, last as isize) as usize;
                     todo.lines.swap(from, to);
                     todo.cursor = to;
                 }
@@ -855,7 +861,7 @@ impl App {
             }
         }
         command
-            .env("GIT_SEQUENCE_EDITOR", format!("cp {}", path.display()))
+            .env("GIT_SEQUENCE_EDITOR", sequence_editor_copy(&path))
             .env("GIT_EDITOR", &editor);
         let outcome = super::run_with_terminal(&mut command);
         let _ = std::fs::remove_file(&path);

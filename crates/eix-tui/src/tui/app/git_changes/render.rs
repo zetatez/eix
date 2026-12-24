@@ -24,7 +24,7 @@ pub(super) fn git_changes_help_rows(panel: Panel) -> Vec<(String, String)> {
         ),
         (
             "R".into(),
-            "rescan (except in branches, which renames, and commits, which rewords)".into(),
+            "rescan · rename a branch · reword a commit in $EDITOR".into(),
         ),
         (
             "Enter".into(),
@@ -82,10 +82,6 @@ pub(super) fn git_changes_help_rows(panel: Panel) -> Vec<(String, String)> {
         (
             "r".into(),
             "reword a commit · rebase onto a branch · refetch (files)".into(),
-        ),
-        (
-            "R".into(),
-            "rename a branch · reword a commit in $EDITOR".into(),
         ),
         ("M n".into(), "merge / create a branch".into()),
         (
@@ -168,20 +164,34 @@ pub(super) fn git_changes_help_rows(panel: Panel) -> Vec<(String, String)> {
     rows
 }
 
+/// The semantic colour for a slot before depth quantisation, falling back when
+/// the preset leaves the primary slot transparent (`Reset`).
+fn raw_slot_or(theme: Theme, slot: theme::Slot, fallback: theme::Slot) -> Color {
+    let color = theme.color(slot);
+    if color == Color::Reset {
+        theme.color(fallback)
+    } else {
+        color
+    }
+}
+
 pub(super) fn git_changes_selection(theme: Theme, focused: bool) -> Color {
     if !focused {
         return composer_selection(theme);
     }
+    let depth = theme::depth();
+    if depth == theme::Depth::Plain {
+        return Color::Reset;
+    }
     let Some(base) = theme.panel.or(theme.background) else {
         // No preset: brighten the fixed slate toward the body text.
-        return blend_color(COMPOSER_SELECTION, composer_text(theme), 0.20);
+        let tint = theme.color(theme::Slot::PromptText);
+        return theme::paint_color(blend_color(COMPOSER_SELECTION, tint, 0.20), depth);
     };
-    // Transparent accents fall back to reset, which cannot be blended.
-    let tint = match composer_accent(theme) {
-        accent @ Color::Rgb(..) => accent,
-        _ => composer_text(theme),
-    };
-    blend_color(base, tint, 0.34)
+    // Blend the raw palette colours, then reduce to what the terminal shows;
+    // quantising first would collapse an indexed preset tint onto a grey.
+    let tint = raw_slot_or(theme, theme::Slot::PromptAccent, theme::Slot::PromptText);
+    theme::paint_color(blend_color(base, tint, 0.34), depth)
 }
 
 /// Paint the cursor's row with the selection background. The focused window
@@ -199,13 +209,118 @@ pub(super) fn tint_line(line: &mut Line<'static>, theme: Theme, focused: bool) {
 /// Rows covered by a range select but not under the cursor get a dimmer wash
 /// than the cursor's own row, so the cursor stays findable inside the range.
 pub(super) fn range_line(line: &mut Line<'static>, theme: Theme) {
-    let style = Style::default().bg(match theme.panel.or(theme.background) {
-        Some(base) => blend_color(base, composer_accent(theme), 0.10),
-        None => COMPOSER_SELECTION,
-    });
+    let depth = theme::depth();
+    let background = if depth == theme::Depth::Plain {
+        Color::Reset
+    } else {
+        match theme.panel.or(theme.background) {
+            Some(base) => {
+                let tint = raw_slot_or(theme, theme::Slot::Accent, theme::Slot::Text);
+                theme::paint_color(blend_color(base, tint, 0.10), depth)
+            }
+            None => theme.slot_color(theme::Slot::SelectionBg, depth),
+        }
+    };
+    let style = Style::default().bg(background);
     for span in &mut line.spans {
         span.style = span.style.patch(style);
     }
+}
+
+fn relative_luminance((red, green, blue): (u8, u8, u8)) -> f32 {
+    fn channel(value: u8) -> f32 {
+        let value = f32::from(value) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+}
+
+fn contrast_ratio(first: f32, second: f32) -> f32 {
+    let (lighter, darker) = if first > second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// Warning ink for the git window. The semantic warning slot stays amber on
+/// dark pages, but on light pages that amber falls below readable contrast;
+/// darken it (keeping its hue) until it reads on the page, panel and the
+/// selection washes the cursor can paint over it.
+pub(super) fn git_changes_warn(theme: Theme) -> Color {
+    let depth = theme::depth();
+    let raw = theme.color(theme::Slot::PromptWarn);
+    if depth == theme::Depth::Plain {
+        return Color::Reset;
+    }
+    let Some(page) = theme.background.or(theme.panel).and_then(theme::rgb) else {
+        return theme::paint_color(raw, depth);
+    };
+    if relative_luminance(page) <= 0.6 {
+        return theme::paint_color(raw, depth);
+    }
+    if depth == theme::Depth::Ansi16 {
+        // A 16-colour terminal quantises amber to bright yellow, which washes
+        // out on a light page; black is the dark ink every palette provides.
+        return Color::Indexed(0);
+    }
+    let Some((red, green, blue)) = theme::rgb(raw) else {
+        return theme::paint_color(raw, depth);
+    };
+    let mut backgrounds = Vec::new();
+    let mut add_background = |color: Color| {
+        for candidate in [color, theme::paint_color(color, depth)] {
+            if let Some(rgb) = theme::rgb(candidate) {
+                let luminance = relative_luminance(rgb);
+                if !backgrounds.contains(&luminance) {
+                    backgrounds.push(luminance);
+                }
+            }
+        }
+    };
+    for background in [
+        theme.background,
+        theme.panel,
+        Some(composer_selection(theme)),
+        Some(git_changes_selection(theme, true)),
+        Some(git_changes_selection(theme, false)),
+        Some(dialog_background(theme)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        add_background(background);
+    }
+    let mut channels = [f32::from(red), f32::from(green), f32::from(blue)];
+    for _ in 0..128 {
+        let rounded = [
+            channels[0].round() as u8,
+            channels[1].round() as u8,
+            channels[2].round() as u8,
+        ];
+        let painted = theme::paint_color(Color::Rgb(rounded[0], rounded[1], rounded[2]), depth);
+        let ink = theme::rgb(painted).map(relative_luminance).unwrap_or(0.0);
+        if backgrounds
+            .iter()
+            .all(|background| contrast_ratio(ink, *background) >= 4.5)
+        {
+            return painted;
+        }
+        channels = channels.map(|channel| channel * 0.92);
+    }
+    theme::paint_color(
+        Color::Rgb(
+            channels[0].round() as u8,
+            channels[1].round() as u8,
+            channels[2].round() as u8,
+        ),
+        depth,
+    )
 }
 
 /// One row of a flat panel that carries a single preformatted label.
@@ -612,12 +727,7 @@ pub(super) fn dir_line(
 
 /// One branch: a marker for the checked-out branch, its name, then how far it
 /// sits from its upstream.
-pub(super) fn branch_line(
-    row: &BranchRow,
-    selected: bool,
-    width: usize,
-    theme: Theme,
-) -> Line<'static> {
+pub(super) fn branch_line(row: &BranchRow, width: usize, theme: Theme) -> Line<'static> {
     let marker = if row.current { "* " } else { "  " };
     let track = match (row.ahead, row.behind) {
         (0, 0) => String::new(),
@@ -644,24 +754,16 @@ pub(super) fn branch_line(
     if !track.is_empty() {
         spans.push(Span::styled(
             track,
-            Style::default().fg(composer_warn(theme)),
+            Style::default().fg(git_changes_warn(theme)),
         ));
     }
-    let mut line = Line::from(spans);
-    if selected {
-        let style = Style::default().bg(composer_selection(theme));
-        for span in &mut line.spans {
-            span.style = span.style.patch(style);
-        }
-    }
-    line
+    Line::from(spans)
 }
 
 /// One commit: a marker while it is the copied one, short hash, subject, then
 /// the author's relative date.
 pub(super) fn commit_line(
     row: &CommitRow,
-    selected: bool,
     yanked: bool,
     width: usize,
     theme: Theme,
@@ -678,7 +780,7 @@ pub(super) fn commit_line(
     let room = width.saturating_sub(hash_width + date_width).max(1);
     let mut spans = Vec::with_capacity(4);
     spans.push(if yanked {
-        Span::styled(marker, Style::default().fg(composer_warn(theme)))
+        Span::styled(marker, Style::default().fg(git_changes_warn(theme)))
     } else {
         Span::raw(marker)
     });
@@ -729,42 +831,22 @@ pub(super) fn commit_line(
             Style::default().fg(composer_muted(theme)),
         ));
     }
-    let mut line = Line::from(spans);
-    if selected {
-        let style = Style::default().bg(composer_selection(theme));
-        for span in &mut line.spans {
-            span.style = span.style.patch(style);
-        }
-    }
-    line
+    Line::from(spans)
 }
 
 /// One stash entry: its ref, then the message git recorded with it.
-pub(super) fn stash_line(
-    row: &StashRow,
-    selected: bool,
-    width: usize,
-    theme: Theme,
-) -> Line<'static> {
+pub(super) fn stash_line(row: &StashRow, width: usize, theme: Theme) -> Line<'static> {
     let reference = format!("{} ", row.reference);
     let room = width
         .saturating_sub(glyphs::width(reference.as_str()))
         .max(1);
-    let spans = vec![
+    Line::from(vec![
         Span::styled(reference, Style::default().fg(composer_accent(theme))),
         Span::styled(
             truncate(&row.message, room),
             Style::default().fg(composer_text(theme)),
         ),
-    ];
-    let mut line = Line::from(spans);
-    if selected {
-        let style = Style::default().bg(composer_selection(theme));
-        for span in &mut line.spans {
-            span.style = span.style.patch(style);
-        }
-    }
-    line
+    ])
 }
 
 /// One changed file: indent, status letter, name, then the line counts.
@@ -841,8 +923,34 @@ pub(super) fn file_line(
 /// Pair a unified diff into two columns, lazygit's `W`: removed lines on the
 /// left, added lines on the right, context repeated on both sides so a rewrite
 /// reads as one row instead of two distant ones.
+fn split_diff_backgrounds(theme: Theme) -> (Color, Color) {
+    let depth = theme::depth();
+    if depth == theme::Depth::Plain {
+        return (Color::Reset, Color::Reset);
+    }
+    let Some(base) = theme.background.and_then(theme::rgb) else {
+        return (Color::Reset, Color::Reset);
+    };
+    let light = relative_luminance(base) > 0.6;
+    // A 16-colour terminal has no second green/red pair; keep the markers as
+    // the only change signal, matching the unified diff.
+    if light && depth == theme::Depth::Ansi16 {
+        return (Color::Reset, Color::Reset);
+    }
+    let (delete_slot, add_slot) = if light {
+        (theme::Slot::DiffDeleteBgLight, theme::Slot::DiffAddBgLight)
+    } else {
+        (theme::Slot::DiffDeleteBg, theme::Slot::DiffAddBg)
+    };
+    (
+        theme.paint(delete_slot, depth).unwrap_or(Color::Reset),
+        theme.paint(add_slot, depth).unwrap_or(Color::Reset),
+    )
+}
+
 pub(super) fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> Vec<Line<'static>> {
     let half = width.saturating_sub(3).max(8) / 2;
+    let (delete_bg, add_bg) = split_diff_backgrounds(theme);
     let mut rows = Vec::with_capacity(lines.len());
     let mut index = 0;
     while index < lines.len() {
@@ -905,21 +1013,35 @@ pub(super) fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> V
         for row in 0..removed.len().max(added.len()) {
             let left = removed.get(row).map(String::as_str).unwrap_or_default();
             let right = added.get(row).map(String::as_str).unwrap_or_default();
-            let pad = " ".repeat(half.saturating_sub(glyphs::width(left)));
+            let left_cell = truncate(left, half);
+            let right_cell = truncate(right, half);
+            let left_pad = " ".repeat(half.saturating_sub(glyphs::width(left_cell.as_str())));
+            let right_pad = " ".repeat(half.saturating_sub(glyphs::width(right_cell.as_str())));
+            let left_pad_style = if left.is_empty() {
+                Style::default()
+            } else {
+                Style::default().bg(delete_bg)
+            };
+            let right_pad_style = if right.is_empty() {
+                Style::default()
+            } else {
+                Style::default().bg(add_bg)
+            };
             rows.push(Line::from(vec![
                 Span::styled(
-                    truncate(left, half),
-                    Style::default().fg(composer_danger(theme)),
+                    left_cell,
+                    Style::default().fg(composer_danger(theme)).bg(delete_bg),
                 ),
-                Span::raw(pad),
+                Span::styled(left_pad, left_pad_style),
                 Span::styled(
                     glyphs::split_sep(),
                     Style::default().fg(composer_muted(theme)),
                 ),
                 Span::styled(
-                    truncate(right, half),
-                    Style::default().fg(composer_success(theme)),
+                    right_cell,
+                    Style::default().fg(composer_success(theme)).bg(add_bg),
                 ),
+                Span::styled(right_pad, right_pad_style),
             ]));
         }
     }
