@@ -804,6 +804,13 @@ impl App {
             return None;
         }
 
+        // A pane pinned by an open approval or question card stays on its
+        // tail while the card waits; dragging never scrolls it off.
+        let card_open = dragging
+            && self
+                .views
+                .get(index)
+                .is_some_and(|view| self.card_open_for(&view.session.id));
         let view = &mut self.views[index];
         view.ensure_text_lines();
         if dragging {
@@ -816,13 +823,17 @@ impl App {
                 view.history_armed = true;
                 if view.scroll > 0 {
                     view.scroll -= 1;
-                    view.follow = false;
+                    if !card_open {
+                        view.follow = false;
+                    }
                 }
             } else if y >= bottom {
                 let max_scroll = view.line_count.saturating_sub(inner_height);
                 if view.scroll < max_scroll {
                     view.scroll += 1;
-                    view.follow = false;
+                    if !card_open {
+                        view.follow = false;
+                    }
                 }
             }
         }
@@ -2111,9 +2122,52 @@ impl App {
             }
             Event::Closed(reason) => {
                 self.connected = false;
-                self.error = Some(reason.clone());
-                self.exit_message = Some(reason);
-                self.should_quit = true;
+                self.reconnecting = true;
+                self.last_reconnect_reason = Some(reason);
+                self.status = "reconnecting…".into();
+            }
+            Event::Disconnected {
+                attempt,
+                reconnect_for_ms,
+            } => {
+                self.connected = false;
+                self.reconnecting = true;
+                self.status = if reconnect_for_ms >= crate::tui::controller::RECONNECT_NOTICE_MS {
+                    format!("reconnecting… ({attempt} attempts)")
+                } else {
+                    "reconnecting…".into()
+                };
+            }
+            Event::Reconnected => {
+                self.connected = true;
+                self.reconnecting = false;
+                self.last_reconnect_reason = None;
+                self.error = None;
+                self.status = "reconnected".into();
+                // Re-read the catalog and the pane sessions; a pane with
+                // stored events only needs the tail after its newest seq.
+                let _ = tx.send(Command::Hello);
+                let _ = tx.send(Command::List);
+                for view in &self.views {
+                    let session_id = view.session.id.clone();
+                    match view.events.iter().map(|event| event.seq).max() {
+                        Some(after_seq) if after_seq > 0 => {
+                            let _ = tx.send(Command::Resync {
+                                session_id,
+                                after_seq,
+                            });
+                        }
+                        // A pane attached before any event was stored: rebuild
+                        // its transcript instead of resyncing from zero.
+                        _ => {
+                            self.pending_attach = Some(PendingAttach {
+                                session_id: session_id.clone(),
+                                slot: AttachSlot::Existing(0),
+                            });
+                            let _ = tx.send(Command::Attach(session_id));
+                        }
+                    }
+                }
             }
             Event::RpcSlow(slow) => {
                 self.rpc_slow = slow;
@@ -2851,9 +2905,14 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.scroll_focused(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_focused(-1),
             KeyCode::Char('g') => {
+                let card_open = self
+                    .focused_view()
+                    .is_some_and(|view| self.card_open_for(&view.session.id));
                 if let Some(view) = self.focused_view_mut() {
                     view.scroll = 0;
-                    view.follow = false;
+                    if !card_open {
+                        view.follow = false;
+                    }
                     view.history_armed = true;
                 }
             }

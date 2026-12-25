@@ -1781,7 +1781,7 @@ fn an_unchanged_queue_does_not_rebuild_the_tail() {
         accepted: false,
     }];
 
-    app.views[0].ensure_tail(40, 10, app.theme, 0, &queued);
+    app.views[0].ensure_tail(40, 10, app.theme, 0, &queued, None);
     let first = app.views[0].tail.lines.len();
 
     // Same inputs, borrowed slice rebuilt from the same source: the cache key
@@ -1791,7 +1791,7 @@ fn an_unchanged_queue_does_not_rebuild_the_tail() {
         cancelled: false,
         accepted: false,
     }];
-    app.views[0].ensure_tail(40, 10, app.theme, 0, &again);
+    app.views[0].ensure_tail(40, 10, app.theme, 0, &again, None);
     assert_eq!(
         app.views[0].tail.lines.len(),
         first,
@@ -1913,7 +1913,7 @@ fn a_slow_hook_is_revealed_after_a_delay_and_removed_when_silent() {
         ),
         &tx,
     );
-    app.views[0].ensure_tail(80, 20, app.theme, 0, &[]);
+    app.views[0].ensure_tail(80, 20, app.theme, 0, &[], None);
     let fresh: String = app.views[0]
         .tail
         .lines
@@ -1927,7 +1927,7 @@ fn a_slow_hook_is_revealed_after_a_delay_and_removed_when_silent() {
     );
 
     app.views[0].live_hooks[0].started = Instant::now() - Duration::from_secs(1);
-    app.views[0].ensure_tail(80, 20, app.theme, 0, &[]);
+    app.views[0].ensure_tail(80, 20, app.theme, 0, &[], None);
     let slow: String = app.views[0]
         .tail
         .lines
@@ -1955,7 +1955,7 @@ fn a_slow_hook_is_revealed_after_a_delay_and_removed_when_silent() {
         ),
         &tx,
     );
-    app.views[0].ensure_tail(80, 20, app.theme, 0, &[]);
+    app.views[0].ensure_tail(80, 20, app.theme, 0, &[], None);
     let done: String = app.views[0]
         .tail
         .lines

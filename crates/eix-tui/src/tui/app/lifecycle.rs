@@ -123,6 +123,8 @@ impl App {
             memory_suggestion: None,
             quit_on_dismiss: false,
             connected: false,
+            reconnecting: false,
+            last_reconnect_reason: None,
             tick: 0,
             spinner: 0,
             spinner_at: Instant::now(),
@@ -260,6 +262,16 @@ impl App {
     /// Whether a `session.create` request is still waiting for its reply.
     pub fn is_creating(&self) -> bool {
         self.creating
+    }
+
+    /// True while the controller is reconnecting after a dropped connection.
+    pub fn is_reconnecting(&self) -> bool {
+        self.reconnecting
+    }
+
+    /// Why the connection dropped, if the app is still reconnecting.
+    pub fn reconnect_reason(&self) -> Option<&str> {
+        self.last_reconnect_reason.as_deref()
     }
 
     /// Whether the exit path explicitly closed the panes (`:q` / `:qa`).

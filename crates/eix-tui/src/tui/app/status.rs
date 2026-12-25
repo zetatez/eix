@@ -412,7 +412,9 @@ impl App {
             Span::styled(glyphs::sep(), Style::default().fg(muted).bg(panel)),
         ];
         if let Some(session) = session {
-            let (status, status_color) = if self.connected {
+            let (status, status_color) = if self.reconnecting {
+                (self.status.clone(), warn)
+            } else if self.connected {
                 (
                     self.status_glyph(session.status),
                     // The statusline only shows the focused session, so a
@@ -484,6 +486,11 @@ impl App {
                     spans.push(Span::styled(variant, Style::default().fg(warn).bg(panel)));
                 }
             }
+        } else if self.reconnecting {
+            spans.push(Span::styled(
+                self.status.clone(),
+                Style::default().fg(warn).bg(panel),
+            ));
         } else if self.connected {
             spans.push(Span::styled(
                 "no session",

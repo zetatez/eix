@@ -524,7 +524,35 @@ impl App {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let tick = self.tick;
-        self.views[index].ensure_tail(inner_width.max(1), image_rows, theme, tick, queued);
+        let session_id = self.views[index].session.id.clone();
+        // Hide the optimistic bubble the moment the daemon's stored
+        // `UserMessage` lands, so the prompt is never shown twice while the
+        // submit response is still in flight.
+        let pending_bubble = if self.submitting_session.as_deref() == Some(session_id.as_str()) {
+            self.pending_prompt.clone().filter(|prompt| {
+                let baseline = self
+                    .submitting_seq
+                    .as_ref()
+                    .filter(|(id, _)| id == &session_id)
+                    .map(|(_, seq)| *seq);
+                !self.views[index].events.iter().any(|event| {
+                    event.kind == EventKind::UserMessage
+                        && baseline.is_none_or(|before| event.seq > before)
+                        && serde_json::from_value::<UserMessagePayload>(event.payload.clone())
+                            .is_ok_and(|payload| payload.text.trim() == prompt.trim())
+                })
+            })
+        } else {
+            None
+        };
+        self.views[index].ensure_tail(
+            inner_width.max(1),
+            image_rows,
+            theme,
+            tick,
+            queued,
+            pending_bubble.as_deref(),
+        );
         let history_len = self.views[index]
             .history_cache
             .as_ref()

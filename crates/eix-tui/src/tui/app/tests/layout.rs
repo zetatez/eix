@@ -1112,6 +1112,57 @@ fn background_attention_rings_only_for_background_panes_when_enabled() {
     // The focused working pane does not ring.
     app.handle_event(attention("s1"), &tx);
     assert!(!app.take_ring());
+
+    // A focused approval card or question rings too: the user is sitting on
+    // the pane that just blocked, so the bell says "act here now".
+    app.bell = true;
+    app.handle_event(approval_notification("s1", "a-focused"), &tx);
+    assert!(app.take_ring(), "a focused approval rings");
+    app.focus = Focus::Input;
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "input.required",
+            serde_json::json!({
+                "session_id": "s1",
+                "input_id": "i1",
+                "call_id": "c1",
+                "questions": [{
+                    "id": "q1",
+                    "header": "Pick",
+                    "question": "Which?",
+                    "options": [{"label": "A"}, {"label": "B"}],
+                }],
+            }),
+        )),
+        &tx,
+    );
+    assert!(app.take_ring(), "a focused question rings");
+
+    // `bell = false` keeps both silent.
+    app.bell = false;
+    app.handle_event(approval_notification("s1", "a-silent"), &tx);
+    assert!(!app.take_ring());
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "input.required",
+            serde_json::json!({
+                "session_id": "s1",
+                "input_id": "i2",
+                "call_id": "c2",
+                "questions": [{
+                    "id": "q2",
+                    "header": "Pick",
+                    "question": "Which?",
+                    "options": [{"label": "A"}, {"label": "B"}],
+                }],
+            }),
+        )),
+        &tx,
+    );
+    assert!(
+        !app.take_ring(),
+        "bell=false keeps the focused question quiet"
+    );
 }
 
 #[test]

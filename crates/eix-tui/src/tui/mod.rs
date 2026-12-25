@@ -370,6 +370,18 @@ pub async fn run(
                     }
                 }
                 None => {
+                    // A reconnecting app normally keeps its controller alive;
+                    // if the controller is gone while it was reconnecting the
+                    // outage is final, so report it instead of the startup
+                    // "daemon gone" dialog.
+                    if app.is_reconnecting() {
+                        app.exit_message = Some(
+                            app.reconnect_reason()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| "daemon connection lost".to_string()),
+                        );
+                        break;
+                    }
                     daemon_gone = true;
                     break;
                 }

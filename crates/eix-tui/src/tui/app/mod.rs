@@ -703,6 +703,8 @@ struct TailKey {
     math_rev: u64,
     /// Fingerprint of the hook rows currently revealed in the live tail.
     hooks: u64,
+    /// Length of the optimistic user bubble shown while a prompt is in flight.
+    pending_bubble: usize,
 }
 
 /// A hook still running in the session, keyed by the daemon's hook id. It is
@@ -772,6 +774,9 @@ struct SessionView {
     compaction: Option<String>,
     scroll: usize,
     follow: bool,
+    /// `follow` before an approval/question card forced the pane to its tail.
+    /// Restored once the card is answered or resolved.
+    follow_before_card: Option<bool>,
     /// Explicit open/closed state for collapsible Thinking and tool blocks.
     folds: HashMap<FoldId, bool>,
     /// Line -> foldable block map from the last draw, used for click-to-fold.
@@ -832,6 +837,7 @@ impl SessionView {
             compaction: None,
             scroll: 0,
             follow: true,
+            follow_before_card: None,
             folds: HashMap::new(),
             slots: Vec::new(),
             text_lines: Vec::new(),
@@ -979,6 +985,7 @@ impl SessionView {
         theme: Theme,
         tick: u64,
         queued: &[transcript::QueuedPrompt],
+        pending_bubble: Option<&str>,
     ) {
         let (text_len, reasoning_len) = self
             .stream
@@ -1003,6 +1010,7 @@ impl SessionView {
             .filter(|hook| hook.started.elapsed() >= HOOK_REVEAL_DELAY)
             .collect();
         let hooks_key = hooks_fingerprint(&visible_hooks);
+        let bubble_len = pending_bubble.map(str::len).unwrap_or(0);
         if let Some(key) = self.tail_key.as_ref() {
             if key.width == width
                 && key.rows == rows
@@ -1015,6 +1023,7 @@ impl SessionView {
                 && key.queued == queued_key
                 && key.math_rev == self.tail_math_rev
                 && key.hooks == hooks_key
+                && key.pending_bubble == bubble_len
             {
                 return;
             }
@@ -1041,6 +1050,9 @@ impl SessionView {
             tail.lines.push(parent_link_line(theme));
             tail.slots.push(None);
         }
+        if let Some(text) = pending_bubble {
+            append_pending_bubble(&mut tail, text, width, theme);
+        }
         self.tail = tail;
         self.tail_key = Some(TailKey {
             width,
@@ -1054,6 +1066,7 @@ impl SessionView {
             dots,
             math_rev: self.tail_math_rev,
             hooks: hooks_key,
+            pending_bubble: bubble_len,
         });
         self.text_lines_valid = false;
     }
@@ -3085,6 +3098,11 @@ pub struct App {
     /// returning to a UI that can no longer reach the daemon.
     quit_on_dismiss: bool,
     connected: bool,
+    /// True while the controller is reconnecting after a dropped connection;
+    /// the UI stays usable and keeps its panes, draft and pending submit.
+    reconnecting: bool,
+    /// Last disconnect reason, shown once the retry gives up.
+    last_reconnect_reason: Option<String>,
     tick: u64,
     /// Braille frame index for running sessions. Advanced from wall-clock
     /// time in `tick`, not by tick count, so a late tick cannot slow the
@@ -4484,6 +4502,81 @@ pub(super) fn wrap_text(text: &str, width: usize) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+
+/// Append an optimistic user bubble for a prompt that is still in flight.
+///
+/// Same right-aligned rounded box as a stored user message, so the swap to
+/// the daemon's `UserMessage` event is invisible: the bubble is drawn under
+/// the live turn and removed the moment the stored event lands.
+fn append_pending_bubble(out: &mut transcript::Transcript, text: &str, width: usize, theme: Theme) {
+    let width = width.saturating_sub(2).max(1);
+    let content_width = ((width * 3 / 4).max(8))
+        .min(width.saturating_sub(4).max(1))
+        .max(1);
+    let wrapped = wrap_text(text.trim_end(), content_width);
+    let content_width = wrapped
+        .iter()
+        .map(|line| glyphs::width(line.as_str()))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let box_width = content_width + 4;
+    let body_pad = width.saturating_sub(box_width);
+    let border = Style::default()
+        .fg(composer_accent(theme))
+        .bg(theme.panel.unwrap_or(Color::Reset));
+    let panel = Style::default().bg(theme.panel.unwrap_or(Color::Reset));
+
+    let mut top = Vec::new();
+    if body_pad > 0 {
+        top.push(Span::raw(" ".repeat(body_pad)));
+    }
+    top.push(Span::styled(
+        format!(
+            "{}{}{}",
+            glyphs::pick("┌", "+"),
+            glyphs::repeat_to(glyphs::current().rule, content_width + 2),
+            glyphs::pick("┐", "+"),
+        ),
+        border,
+    ));
+    out.lines.push(Line::from(top));
+    out.slots.push(None);
+
+    for line in &wrapped {
+        let line_width = glyphs::width(line.as_str());
+        let mut spans = Vec::with_capacity(5);
+        if body_pad > 0 {
+            spans.push(Span::raw(" ".repeat(body_pad)));
+        }
+        spans.push(Span::styled(glyphs::current().vrule, border));
+        spans.push(Span::styled(" ", panel));
+        spans.push(Span::styled(line.clone(), panel));
+        if line_width < content_width {
+            spans.push(Span::styled(" ".repeat(content_width - line_width), panel));
+        }
+        spans.push(Span::styled(" ", panel));
+        spans.push(Span::styled(glyphs::current().vrule, border));
+        out.lines.push(Line::from(spans));
+        out.slots.push(None);
+    }
+
+    let mut bottom = Vec::new();
+    if body_pad > 0 {
+        bottom.push(Span::raw(" ".repeat(body_pad)));
+    }
+    bottom.push(Span::styled(
+        format!(
+            "{}{}{}",
+            glyphs::pick("└", "+"),
+            glyphs::repeat_to(glyphs::current().rule, content_width + 2),
+            glyphs::pick("┘", "+"),
+        ),
+        border,
+    ));
+    out.lines.push(Line::from(bottom));
+    out.slots.push(None);
 }
 
 struct HelpEntry {

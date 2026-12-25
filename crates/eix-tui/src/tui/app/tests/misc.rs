@@ -2362,3 +2362,224 @@ async fn a_short_rpc_timeout_reports_the_bound() {
     assert!(secs.contains("within"), "{secs}");
     assert!(secs.contains("10s"), "{secs}");
 }
+
+#[test]
+fn submitting_shows_the_prompt_as_an_optimistic_bubble_immediately() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.input.set_text("hello optimistic");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+
+    let _ = render_text(&mut app, 80, 24);
+    let tail: String = app.views[0]
+        .tail
+        .lines
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tail.contains("hello optimistic"), "{tail}");
+    assert!(tail.contains("┌"), "bubble has a rounded top: {tail}");
+    assert!(tail.contains("└"), "bubble has a rounded bottom: {tail}");
+
+    // The stored UserMessage replaces the optimistic one; never two bubbles.
+    let event = SessionEvent::new(
+        "s1",
+        1,
+        EventKind::UserMessage,
+        serde_json::json!({"text": "hello optimistic"}),
+    );
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(event).unwrap(),
+        )),
+        &tx,
+    );
+    app.handle_event(
+        Event::Submitted(SubmitResult {
+            session: app.views[0].session.clone(),
+            turn_id: "t1".into(),
+            queued: false,
+        }),
+        &tx,
+    );
+    let rendered = render_text(&mut app, 80, 24);
+    assert_eq!(
+        rendered.matches("hello optimistic").count(),
+        1,
+        "the prompt must be shown exactly once: {rendered}"
+    );
+}
+
+#[test]
+fn a_failed_submit_removes_the_optimistic_bubble_and_restores_the_draft() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.input.set_text("will fail");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let _ = render_text(&mut app, 80, 24);
+    assert!(app.pending_prompt.is_some(), "optimistic bubble armed");
+
+    app.handle_event(
+        Event::Error {
+            context: "submit".into(),
+            message: "daemon rejected the prompt".into(),
+        },
+        &tx,
+    );
+    assert!(app.pending_prompt.is_none());
+    assert_eq!(app.input.text(), "will fail", "draft comes back");
+    let _ = render_text(&mut app, 80, 24);
+    let tail: String = app.views[0]
+        .tail
+        .lines
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!tail.contains("┌"), "optimistic bubble is gone: {tail}");
+}
+
+#[test]
+fn a_card_pins_follow_while_open_and_restores_it_after_the_answer() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let events: Vec<_> = (1..=30)
+        .map(|seq| {
+            SessionEvent::new(
+                "s1",
+                seq,
+                EventKind::UserMessage,
+                serde_json::json!({ "text": format!("turn {seq}") }),
+            )
+        })
+        .collect();
+    let mut app = App::new(None);
+    app.views
+        .push(SessionView::new(Session::new("s1", "one", "/tmp"), events));
+    app.focused = 0;
+    app.connected = true;
+    let _ = render_text(&mut app, 80, 12);
+    app.views[0].follow = false;
+    app.views[0].scroll = 0;
+
+    app.handle_event(approval_notification("s1", "a1"), &tx);
+    assert!(app.views[0].follow, "card pins the pane to its tail");
+    assert_eq!(app.views[0].follow_before_card, Some(false));
+
+    // A scroll-up attempt while the card waits must not unpin the pane.
+    app.scroll_focused(-1);
+    assert!(app.views[0].follow, "still pinned while the card is open");
+
+    app.respond_approval(ApprovalDecision::Approve, &tx);
+    assert!(
+        !app.views[0].follow,
+        "answering restores the pre-card follow (false)"
+    );
+    assert_eq!(app.views[0].follow_before_card, None);
+}
+
+#[test]
+fn a_dropped_connection_enters_reconnecting_without_quitting() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.sessions.push(Session::new("s1", "one", "/tmp"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.input.set_text("draft survives");
+    app.pending_draft = Some(("s1".into(), "draft survives".into()));
+    while rx.try_recv().is_ok() {}
+
+    app.handle_event(Event::Closed("daemon closed the connection".into()), &tx);
+    assert!(!app.should_quit, "a dropped connection must not quit");
+    assert!(app.is_reconnecting());
+    assert!(app.status.contains("reconnecting…"), "{}", app.status);
+    assert_eq!(app.views.len(), 1, "panes survive");
+    assert_eq!(app.sessions.len(), 1, "session list survives");
+    assert_eq!(app.input.text(), "draft survives", "draft survives");
+    assert_eq!(
+        app.pending_draft,
+        Some(("s1".into(), "draft survives".into()))
+    );
+}
+
+#[test]
+fn the_reconnect_status_names_the_attempt_count_after_the_notice_delay() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.handle_event(
+        Event::Disconnected {
+            attempt: 2,
+            reconnect_for_ms: 1_000,
+        },
+        &tx,
+    );
+    assert!(app.is_reconnecting());
+    assert_eq!(app.status, "reconnecting…");
+    app.handle_event(
+        Event::Disconnected {
+            attempt: 5,
+            reconnect_for_ms: 45_000,
+        },
+        &tx,
+    );
+    assert_eq!(app.status, "reconnecting… (5 attempts)");
+}
+
+#[test]
+fn reconnecting_replays_list_and_attach_or_resync_then_clears_the_text() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let with_events = SessionView::new(
+        Session::new("s1", "one", "/tmp"),
+        vec![SessionEvent::new(
+            "s1",
+            7,
+            EventKind::UserMessage,
+            serde_json::json!({"text": "hi"}),
+        )],
+    );
+    app.views.push(with_events);
+    app.sessions.push(Session::new("s1", "one", "/tmp"));
+    app.focused = 0;
+    app.handle_event(Event::Closed("daemon closed the connection".into()), &tx);
+    while rx.try_recv().is_ok() {}
+
+    app.handle_event(Event::Reconnected, &tx);
+    assert!(!app.is_reconnecting());
+    assert!(!app.status.contains("reconnecting"), "{}", app.status);
+    let commands = drain_commands(&mut rx);
+    assert!(commands.iter().any(|c| matches!(c, Command::Hello)));
+    assert!(commands.iter().any(|c| matches!(c, Command::List)));
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        Command::Resync { session_id, after_seq } if session_id == "s1" && *after_seq == 7
+    )));
+}
+
+#[test]
+fn reconnect_backoff_doubles_to_the_cap() {
+    let ms = |attempt| crate::tui::controller::reconnect_backoff(attempt).as_millis() as u64;
+    assert_eq!(ms(0), 250);
+    assert_eq!(ms(1), 500);
+    assert_eq!(ms(2), 1_000);
+    assert_eq!(ms(3), 2_000);
+    assert_eq!(ms(4), 4_000);
+    assert_eq!(ms(5), 5_000, "capped at 5s");
+    assert_eq!(ms(50), 5_000);
+    // Jittered delay stays within [base, base + 25%].
+    for attempt in 0..6 {
+        let base = crate::tui::controller::reconnect_backoff(attempt);
+        let jittered = crate::tui::controller::reconnect_delay(attempt);
+        assert!(jittered >= base, "{jittered:?} < {base:?}");
+        assert!(
+            jittered <= base + base / 4,
+            "{jittered:?} exceeds base+25% of {base:?}"
+        );
+    }
+}

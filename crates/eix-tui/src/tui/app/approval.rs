@@ -3,6 +3,41 @@
 use super::*;
 
 impl App {
+    /// Pin a pane to its tail while an approval or question card is open.
+    /// Remembers the original `follow` once, so answering the card can restore
+    /// a reader who had scrolled up before the card arrived.
+    pub(super) fn keep_follow_for_card(&mut self, session_id: &str) {
+        if let Some(view) = self
+            .views
+            .iter_mut()
+            .find(|view| view.session.id == session_id)
+        {
+            if view.follow_before_card.is_none() {
+                view.follow_before_card = Some(view.follow);
+            }
+            view.follow = true;
+        }
+    }
+
+    /// Restore the `follow` value saved when a card took over the pane, and
+    /// clear the marker so a later card captures a fresh value.
+    pub(super) fn restore_follow_after_card(&mut self, session_id: &str) {
+        if let Some(view) = self
+            .views
+            .iter_mut()
+            .find(|view| view.session.id == session_id)
+        {
+            if let Some(previous) = view.follow_before_card.take() {
+                view.follow = previous;
+            }
+        }
+    }
+
+    /// Whether this session has an unanswered approval or question card.
+    pub(super) fn card_open_for(&self, session_id: &str) -> bool {
+        self.approvals.contains_key(session_id) || self.inputs.contains_key(session_id)
+    }
+
     /// Route keys owned by a blocking approval or question card. Returns true
     /// when the card consumed the key, so both prompt and transcript focus
     /// behave the same in every layout.
@@ -181,6 +216,9 @@ impl App {
             self.approvals.remove(session_id);
             self.approval_rev = self.approval_rev.wrapping_add(1);
             self.close_diff_view_for(session_id);
+            if !self.card_open_for(session_id) {
+                self.restore_follow_after_card(session_id);
+            }
             return;
         };
         // Keep an in-progress hunk selection and cursor when the same card is
@@ -232,6 +270,9 @@ impl App {
             });
         let Some(mut next) = next else {
             self.inputs.remove(session_id);
+            if !self.card_open_for(session_id) {
+                self.restore_follow_after_card(session_id);
+            }
             return;
         };
         // Keep tab, highlighted rows, typed text and committed answers when
@@ -381,11 +422,15 @@ impl App {
             if count == 1 { "" } else { "s" }
         );
         let _ = tx.send(Command::Input {
-            session_id,
+            session_id: session_id.clone(),
             input_id,
             answers,
             option_index: None,
         });
+        self.inputs.remove(&session_id);
+        if !self.card_open_for(&session_id) {
+            self.restore_follow_after_card(&session_id);
+        }
     }
 
     /// Move the highlight in the focused approval card's action list.
@@ -470,6 +515,11 @@ impl App {
             hunks,
             reason,
         });
+        // Answering the card ends its pin: a reader who had scrolled up goes
+        // back to where they were instead of being held at the tail.
+        if !self.inputs.contains_key(session_id) {
+            self.restore_follow_after_card(session_id);
+        }
     }
 
     pub(super) fn edit_proposed(&mut self, tx: &UnboundedSender<Command>) {

@@ -1389,6 +1389,13 @@ impl App {
 
     pub(super) fn scroll_focused(&mut self, amount: isize) {
         let index = self.focused;
+        // A pane pinned by an open approval or question card must stay on its
+        // tail: scrolling up while the card waits would hide the decision the
+        // turn is blocked on.
+        let card_open = self
+            .views
+            .get(index)
+            .is_some_and(|view| self.card_open_for(&view.session.id));
         // Pane borders omit the bottom row, so the transcript viewport is the
         // pane height minus its top border. This is only needed to detect the
         // tail; rendering still clamps the actual window.
@@ -1414,7 +1421,9 @@ impl App {
             if view.follow {
                 view.scroll = max_scroll;
             }
-            view.follow = false;
+            if !card_open {
+                view.follow = false;
+            }
             // Scrolling up is an explicit request for older content, so allow
             // another page even if the previous page added very few lines.
             view.history_armed = true;
@@ -1424,7 +1433,9 @@ impl App {
         view.scroll = view.scroll.saturating_add(amount as usize).min(max_scroll);
         // Resume auto-follow once the viewport is back at (or just above) the
         // tail. A deliberate pause further up stays paused as output streams.
-        view.follow = max_scroll.saturating_sub(view.scroll) <= FOLLOW_SNAP_LINES;
+        if !card_open {
+            view.follow = max_scroll.saturating_sub(view.scroll) <= FOLLOW_SNAP_LINES;
+        }
         if view.follow {
             view.scroll = max_scroll;
         }

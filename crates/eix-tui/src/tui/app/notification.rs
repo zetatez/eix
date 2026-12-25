@@ -869,17 +869,14 @@ impl App {
                     // waits for the user to come to it.
                     let interrupt = policy.may_interrupt(is_focused);
                     if interrupt {
-                        if let Some(view) = self
-                            .views
-                            .iter_mut()
-                            .find(|view| view.session.id == params.session_id)
-                        {
-                            view.follow = true;
-                        }
+                        self.keep_follow_for_card(&params.session_id);
                         if is_focused {
                             // The turn is blocked on the card; let j/k/Enter drive
                             // it without first leaving the prompt.
                             self.focus = Focus::Transcript;
+                            if self.bell {
+                                self.ring = true;
+                            }
                         }
                         self.status = format!("approval needed: {}", params.summary);
                     }
@@ -957,15 +954,12 @@ impl App {
                     // A question blocks its turn the same way an approval does,
                     // so it follows the same policy instead of always jumping.
                     if policy.may_interrupt(is_focused) {
-                        if let Some(view) = self
-                            .views
-                            .iter_mut()
-                            .find(|view| view.session.id == params.session_id)
-                        {
-                            view.follow = true;
-                        }
+                        self.keep_follow_for_card(&params.session_id);
                         if is_focused {
                             self.focus = Focus::Transcript;
+                            if self.bell {
+                                self.ring = true;
+                            }
                         }
                         self.status = params
                             .questions
@@ -1075,6 +1069,9 @@ impl App {
                         params.call_id.is_empty() || pending.call_id == params.call_id
                     }) {
                         self.inputs.remove(&params.session_id);
+                        if !self.card_open_for(&params.session_id) {
+                            self.restore_follow_after_card(&params.session_id);
+                        }
                     }
                 }
             }
@@ -1100,6 +1097,9 @@ impl App {
                     }
                     // A question cannot outlive its turn.
                     self.inputs.remove(&done.session_id);
+                    if !self.card_open_for(&done.session_id) {
+                        self.restore_follow_after_card(&done.session_id);
+                    }
                     // The step the tile showed ended with the turn.
                     self.worker_activity.remove(&done.session_id);
                     // Nor can a backoff: the turn is over, so no attempt is

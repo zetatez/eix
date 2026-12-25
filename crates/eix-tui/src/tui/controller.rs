@@ -5,6 +5,7 @@
 //! can be in flight while deltas keep arriving.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use eix_core::{
@@ -750,9 +751,45 @@ pub enum Event {
         message: String,
     },
     Closed(String),
+    /// The connection dropped and the controller is backing off before the
+    /// next reconnect attempt. `reconnect_for_ms` is how long the outage has
+    /// lasted so far, so the UI can add the attempt count after 30 s.
+    Disconnected {
+        attempt: u32,
+        reconnect_for_ms: u64,
+    },
+    /// Connected and authenticated again; the UI replays sessions and panes.
+    Reconnected,
     /// A request has been waiting past `RPC_SLOW_AFTER` (true) or finally
     /// answered/timed out (false), so the status bar can show progress.
     RpcSlow(bool),
+}
+
+/// First reconnect delay. Each failed attempt doubles it up to [`RECONNECT_MAX`].
+pub(crate) const RECONNECT_BASE: Duration = Duration::from_millis(250);
+/// Longest wait between reconnect attempts.
+pub(crate) const RECONNECT_MAX: Duration = Duration::from_secs(5);
+/// Outage length after which the status line shows the attempt count.
+pub(crate) const RECONNECT_NOTICE_MS: u64 = 30_000;
+
+/// Exponential backoff without jitter: 250 ms, 500 ms, 1 s, ... capped at 5 s.
+pub(crate) fn reconnect_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(8);
+    RECONNECT_BASE
+        .saturating_mul(1u32 << shift)
+        .min(RECONNECT_MAX)
+}
+
+/// Backoff plus up to 25% deterministic jitter so clients do not stampede a
+/// restarting daemon in lockstep.
+pub(crate) fn reconnect_delay(attempt: u32) -> Duration {
+    let base = reconnect_backoff(attempt);
+    let span = (base.as_millis() as u64 / 4).max(1);
+    let jitter = (std::process::id() as u64)
+        .wrapping_mul(31)
+        .wrapping_add(u64::from(attempt).wrapping_mul(17))
+        % span;
+    base + Duration::from_millis(jitter)
 }
 
 pub fn spawn(
@@ -785,25 +822,6 @@ async fn run(
     ev_tx: UnboundedSender<Event>,
 ) -> Result<()> {
     let cwd = std::env::current_dir().context("cannot determine current directory")?;
-    ensure_endpoint(&endpoint, &data_dir, config.as_deref()).await?;
-    let (requester, mut net_events) = Requester::connect(&endpoint).await?;
-    // Publish the slow-request flag to the UI without making the draw path
-    // poll anything: one small observer task per connection.
-    {
-        let slow = requester.slow_flag();
-        let events = ev_tx.clone();
-        tokio::spawn(async move {
-            let mut last = false;
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let now = slow.load(std::sync::atomic::Ordering::Relaxed);
-                if now != last {
-                    last = now;
-                    let _ = events.send(Event::RpcSlow(now));
-                }
-            }
-        });
-    }
     // Capture lives in the client, so dictation is driven here rather than by
     // the request dispatcher: it owns a long-lived task and a stop handle.
     let capture = eix_core::Config::load(config.as_deref())
@@ -811,114 +829,177 @@ async fn run(
         .voice
         .capture;
     let mut stop: Option<tokio::sync::oneshot::Sender<()>> = None;
-
-    // Commands stay strictly ordered (one in flight, the rest queued), but a
-    // slow one no longer stalls notifications: streaming output keeps flowing
-    // while, say, a provider catalog refresh is pending.
+    // Commands stay strictly ordered (one in flight, the rest queued), and the
+    // queue survives a reconnect so work submitted during an outage still runs
+    // once the daemon is back.
     let mut pending: std::collections::VecDeque<Command> = std::collections::VecDeque::new();
-    let mut done_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
-    let mut busy = false;
-    let mut closed = false;
+    let mut cmd_closed = false;
+    let mut ever_connected = false;
+    let mut failed: u32 = 0;
+    let mut outage_started: Option<Instant> = None;
 
     loop {
-        // Start the next queued command whenever the previous one finished.
-        while !busy {
-            let Some(command) = pending.pop_front() else {
-                break;
-            };
-            match command {
-                Command::VoiceStart { session_id, file } => {
-                    // Replacing a running capture is the natural meaning of
-                    // pressing the dictation key twice.
-                    if let Some(previous) = stop.take() {
-                        let _ = previous.send(());
-                    }
-                    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                    stop = Some(stop_tx);
-                    let (voice_tx, mut voice_rx) =
-                        mpsc::unbounded_channel::<super::voice::VoiceEvent>();
-                    let requester = requester.clone();
-                    let config = capture.clone();
-                    tokio::spawn(super::voice::dictate(
-                        requester, config, session_id, file, stop_rx, voice_tx,
-                    ));
-                    let events = ev_tx.clone();
-                    tokio::spawn(async move {
-                        while let Some(event) = voice_rx.recv().await {
-                            let _ = events.send(Event::Voice(event));
-                        }
-                    });
-                }
-                Command::VoiceStop => {
-                    if let Some(previous) = stop.take() {
-                        let _ = previous.send(());
-                    }
-                }
-                // Each MCP toggle runs in its own task so a slow round-trip for
-                // one server never blocks another server or the command queue.
-                Command::SetMcpEnabled { name, enabled } => {
-                    let requester = requester.clone();
-                    let events = ev_tx.clone();
-                    tokio::spawn(toggle_mcp(requester, events, name, enabled));
-                }
-                command => {
-                    let label = command.label();
-                    let requester = requester.clone();
-                    let events = ev_tx.clone();
-                    let cwd = cwd.clone();
-                    let (finished, rx) = tokio::sync::oneshot::channel();
-                    tokio::spawn(async move {
-                        if let Err(err) = dispatch(command, &requester, &events, &cwd).await {
-                            let _ = events.send(Event::Error {
-                                context: label.to_string(),
-                                message: format!("{err:#}"),
-                            });
-                        }
-                        let _ = finished.send(());
-                    });
-                    done_rx = Some(rx);
-                    busy = true;
-                }
-            }
-        }
-        if closed && !busy && pending.is_empty() {
+        if cmd_closed && pending.is_empty() {
             break;
         }
-
-        tokio::select! {
-            command = cmd_rx.recv(), if !closed => {
-                match command {
-                    Some(command) => pending.push_back(command),
-                    None => closed = true,
+        // The first connection is fatal on failure: the daemon could not start
+        // or rejected us. Once connected, an outage is retried with backoff
+        // instead of quitting the UI.
+        let connected = match ensure_endpoint(&endpoint, &data_dir, config.as_deref()).await {
+            Ok(()) => Requester::connect(&endpoint).await,
+            Err(err) => Err(err),
+        };
+        let (requester, mut net_events) = match connected {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !ever_connected {
+                    return Err(err);
                 }
+                failed = failed.saturating_add(1);
+                let for_ms = outage_started
+                    .map(|at| at.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                let _ = ev_tx.send(Event::Disconnected {
+                    attempt: failed,
+                    reconnect_for_ms: for_ms,
+                });
+                tokio::time::sleep(reconnect_delay(failed - 1)).await;
+                continue;
             }
-            // Resolves when the in-flight command's task signals completion;
-            // pending forever when nothing is running.
-            _ = async {
-                match done_rx.as_mut() {
-                    Some(rx) => {
-                        let _ = rx.await;
-                    }
-                    None => std::future::pending().await,
-                }
-            } => {
-                done_rx = None;
-                busy = false;
-            }
-            event = net_events.recv() => {
-                match event {
-                    Some(NetEvent::Notification(notification)) => {
-                        let _ = ev_tx.send(Event::Notification(notification));
-                    }
-                    Some(NetEvent::Closed(reason)) => {
-                        let _ = ev_tx.send(Event::Closed(reason));
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            else => break,
+        };
+        if ever_connected {
+            let _ = ev_tx.send(Event::Reconnected);
         }
+        ever_connected = true;
+        // Publish the slow-request flag to the UI without making the draw path
+        // poll anything: one small observer task per connection.
+        {
+            let slow = requester.slow_flag();
+            let events = ev_tx.clone();
+            tokio::spawn(async move {
+                let mut last = false;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let now = slow.load(std::sync::atomic::Ordering::Relaxed);
+                    if now != last {
+                        last = now;
+                        let _ = events.send(Event::RpcSlow(now));
+                    }
+                }
+            });
+        }
+        let mut done_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+        let mut busy = false;
+        loop {
+            // Start the next queued command whenever the previous one finished.
+            while !busy {
+                let Some(command) = pending.pop_front() else {
+                    break;
+                };
+                match command {
+                    Command::VoiceStart { session_id, file } => {
+                        // Replacing a running capture is the natural meaning of
+                        // pressing the dictation key twice.
+                        if let Some(previous) = stop.take() {
+                            let _ = previous.send(());
+                        }
+                        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                        stop = Some(stop_tx);
+                        let (voice_tx, mut voice_rx) =
+                            mpsc::unbounded_channel::<super::voice::VoiceEvent>();
+                        let requester = requester.clone();
+                        let config = capture.clone();
+                        tokio::spawn(super::voice::dictate(
+                            requester, config, session_id, file, stop_rx, voice_tx,
+                        ));
+                        let events = ev_tx.clone();
+                        tokio::spawn(async move {
+                            while let Some(event) = voice_rx.recv().await {
+                                let _ = events.send(Event::Voice(event));
+                            }
+                        });
+                    }
+                    Command::VoiceStop => {
+                        if let Some(previous) = stop.take() {
+                            let _ = previous.send(());
+                        }
+                    }
+                    // Each MCP toggle runs in its own task so a slow round-trip
+                    // for one server never blocks another server or the queue.
+                    Command::SetMcpEnabled { name, enabled } => {
+                        let requester = requester.clone();
+                        let events = ev_tx.clone();
+                        tokio::spawn(toggle_mcp(requester, events, name, enabled));
+                    }
+                    command => {
+                        let label = command.label();
+                        let requester = requester.clone();
+                        let events = ev_tx.clone();
+                        let cwd = cwd.clone();
+                        let (finished, rx) = tokio::sync::oneshot::channel();
+                        tokio::spawn(async move {
+                            if let Err(err) = dispatch(command, &requester, &events, &cwd).await {
+                                let _ = events.send(Event::Error {
+                                    context: label.to_string(),
+                                    message: format!("{err:#}"),
+                                });
+                            }
+                            let _ = finished.send(());
+                        });
+                        done_rx = Some(rx);
+                        busy = true;
+                    }
+                }
+            }
+            if cmd_closed && !busy && pending.is_empty() {
+                break;
+            }
+
+            tokio::select! {
+                command = cmd_rx.recv(), if !cmd_closed => {
+                    match command {
+                        Some(command) => pending.push_back(command),
+                        None => cmd_closed = true,
+                    }
+                }
+                // Resolves when the in-flight command's task signals completion;
+                // pending forever when nothing is running.
+                _ = async {
+                    match done_rx.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    done_rx = None;
+                    busy = false;
+                }
+                event = net_events.recv() => {
+                    match event {
+                        Some(NetEvent::Notification(notification)) => {
+                            let _ = ev_tx.send(Event::Notification(notification));
+                        }
+                        Some(NetEvent::Closed(reason)) => {
+                            let _ = ev_tx.send(Event::Closed(reason));
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if cmd_closed && !busy && pending.is_empty() {
+            break;
+        }
+        // Connection dropped: notify once, then back off before the next try.
+        outage_started = Some(Instant::now());
+        failed = 1;
+        let _ = ev_tx.send(Event::Disconnected {
+            attempt: failed,
+            reconnect_for_ms: 0,
+        });
+        tokio::time::sleep(reconnect_delay(failed - 1)).await;
     }
     Ok(())
 }
