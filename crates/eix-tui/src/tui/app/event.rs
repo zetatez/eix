@@ -2604,6 +2604,25 @@ impl App {
             self.handle_diff_key(key, tx);
             return;
         }
+        // macOS terminals that report modifier keys (kitty with keyboard
+        // enhancement) deliver Cmd+V as `v` + SUPER rather than a bracketed
+        // paste. Without this the chord falls through to the editor as a
+        // plain ignored key and a clipboard screenshot can never be attached.
+        if cfg!(target_os = "macos")
+            && matches!(
+                key.code,
+                KeyCode::Char(code)
+                    if crate::tui::clipboard::is_macos_paste_chord(
+                        code,
+                        key.modifiers.contains(KeyModifiers::SUPER),
+                        key.modifiers.contains(KeyModifiers::CONTROL),
+                        key.modifiers.contains(KeyModifiers::ALT),
+                    )
+            )
+        {
+            self.paste_clipboard();
+            return;
+        }
         // Insert/visual keys belong to the editor, so a pane leader must not
         // leak into typed input. Normal mode shares the transcript leader.
         if self.input.mode() != Mode::Normal {

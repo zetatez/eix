@@ -4,6 +4,8 @@
 //! slow tick all funnel into [`App`], which owns every piece of UI state.
 
 mod app;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod clipboard;
 mod controller;
 mod diff;
 pub mod doctor;
@@ -610,7 +612,14 @@ fn read_clipboard_image() -> Option<Vec<u8>> {
         }
     }
     if cfg!(target_os = "macos") {
-        return clipboard_image_command("pngpaste", &["-"]);
+        #[cfg(target_os = "macos")]
+        {
+            return clipboard::read_macos_clipboard_image();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return clipboard_image_command("pngpaste", &["-"]);
+        }
     }
     if cfg!(target_os = "windows") {
         let path = windows_clipboard_image()?;
