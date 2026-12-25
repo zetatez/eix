@@ -341,13 +341,14 @@ fn pasted_images_show_inside_the_prompt() {
 
     app.pending_images = vec![file.to_string_lossy().into_owned()];
     let rendered = render_text(&mut app, 80, 24);
-    assert!(rendered.contains("[image]"), "{rendered}");
-    assert!(rendered.contains("paste-4242.png"), "{rendered}");
-    assert!(rendered.contains("512 B"), "{rendered}");
+    assert!(rendered.contains("[image 1]"), "{rendered}");
+    assert!(!rendered.contains("paste-4242.png"), "{rendered}");
+    assert!(!rendered.contains("512 B"), "{rendered}");
 
     // Submitting clears the message, and the placeholder goes with it.
     app.pending_images.clear();
     let cleared = render_text(&mut app, 80, 24);
+    assert!(!cleared.contains("[image 1]"), "{cleared}");
     assert!(!cleared.contains("paste-4242.png"), "{cleared}");
     let _ = std::fs::remove_dir_all(&dir);
 }

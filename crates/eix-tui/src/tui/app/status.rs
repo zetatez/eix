@@ -248,9 +248,9 @@ impl App {
         // while it is showing instead of scrolling the preview out of sight.
         let preview = self.voice_preview.clone();
         let preview_rows = usize::from(preview.is_some());
-        // Attachments keep a strip of their own under the draft: a placeholder
-        // line always, plus rows for a thumbnail when the terminal can paint
-        // one. The caller sized the box with the same numbers.
+        // Attachments keep a strip of their own under the draft: one text line
+        // of `[image N]` tags, never a thumbnail. The caller sized the box with
+        // the same numbers.
         let strip = attachment_rows(&self.pending_images).min(inner_height.saturating_sub(1));
         let text_rows = inner_height.saturating_sub(strip).max(1);
         let draft_rows = text_rows.saturating_sub(preview_rows).max(1);
@@ -311,38 +311,6 @@ impl App {
                     ..strip_area
                 },
             );
-            // The placeholder above already names the file, so a terminal
-            // without a graphics protocol loses nothing.
-            if strip_area.height > 1 && crate::tui::math_image::enabled() {
-                let text = self.input.text();
-                let index = attachment_preview_index(&self.pending_images, &text);
-                if let Some(path) = self.pending_images.get(index) {
-                    let slot = Rect {
-                        y: strip_area.y.saturating_add(1),
-                        height: strip_area.height.saturating_sub(1),
-                        ..strip_area
-                    };
-                    if let Some(image) = crate::tui::math_image::render_file(
-                        std::path::Path::new(path),
-                        None,
-                        Some(slot.width),
-                        Some(slot.height),
-                    ) {
-                        let rect = Rect {
-                            width: image.cols.min(slot.width),
-                            height: image.rows.min(slot.height),
-                            ..slot
-                        };
-                        if !rect.is_empty() {
-                            crate::tui::math_image::paint(frame, rect, &image);
-                            // The protocol paints escape sequences over the
-                            // cells; keep them in the diff so a redraw does not
-                            // leave a blank hole where the thumbnail was.
-                            repaint_overlay(frame, rect);
-                        }
-                    }
-                }
-            }
         }
 
         // The error dialog covers the prompt; don't leave a blinking input

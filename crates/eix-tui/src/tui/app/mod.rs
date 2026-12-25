@@ -468,87 +468,37 @@ fn merge_commands(
 }
 
 /// Rows the attachment strip under the draft needs: none without images, one
-/// placeholder line, or a label plus four rows for a thumbnail when the
-/// terminal can paint one. Taken out of the prompt's twelve-row cap, never on
-/// top of it.
+/// text line of `[image N]` tags otherwise. Taken out of the prompt's
+/// twelve-row cap, never on top of it.
 pub(super) fn attachment_rows(images: &[String]) -> usize {
-    if images.is_empty() {
-        0
-    } else if crate::tui::math_image::enabled() {
-        5
-    } else {
-        1
-    }
+    usize::from(!images.is_empty())
 }
 
-/// Attachment the strip previews and the `[image N]` tag that names it.
-///
-/// The first `[image N]` still present in the draft picks the attachment its
-/// number refers to (`[image 2]` is `pending_images[1]`), so deleting
-/// `[image 1]` leaves the strip naming `[image 2]` and the file it points at.
-/// A draft with no placeholder keeps the old first-attachment strip and the
-/// bare `[image]` tag.
-fn attachment_preview(images: &[String], text: &str) -> Option<(usize, String)> {
+/// One-line text list of the pending attachments for the strip, e.g.
+/// `[image 1] [image 2]`. No thumbnail is drawn and no file name is shown: the
+/// numbers follow the `[image N]` placeholders still present in the draft, so
+/// deleting a placeholder drops that tag and keeps the remaining numbers. A
+/// draft with no placeholder lists the attachments as `1..N`. Sized to the
+/// strip so the tags cannot spill into the border.
+pub(super) fn attachment_label(images: &[String], text: &str, width: usize) -> String {
     if images.is_empty() {
-        return None;
+        return String::new();
     }
     let placeholders = event::image_placeholders(text);
-    if placeholders.is_empty() {
-        let tag = if images.len() > 1 {
-            format!("[image 1/{}]", images.len())
-        } else {
-            "[image]".to_string()
-        };
-        return Some((0, tag));
-    }
-    let total = placeholders.len();
-    let number = placeholders[0];
-    let index = number.saturating_sub(1).min(images.len() - 1);
-    let tag = if total > 1 {
-        format!("[image {number}/{total}]")
+    let numbers: Vec<usize> = if placeholders.is_empty() {
+        (1..=images.len()).collect()
     } else {
-        format!("[image {number}]")
+        placeholders
+            .into_iter()
+            .filter(|number| *number <= images.len())
+            .collect()
     };
-    Some((index, tag))
-}
-
-/// Index of the pending attachment the bottom strip previews.
-pub(super) fn attachment_preview_index(images: &[String], text: &str) -> usize {
-    attachment_preview(images, text).map_or(0, |(index, _)| index)
-}
-
-/// One-line placeholder for the attachment strip, e.g.
-/// `[image 1/2] paste-1790.png · 73.4 KiB`. The number follows the
-/// `[image N]` placeholders still present in the draft, so deleting one
-/// placeholder never leaves the strip claiming a number the text dropped.
-/// Sized to the strip so a long path cannot spill into the border.
-pub(super) fn attachment_label(images: &[String], text: &str, width: usize) -> String {
-    let Some((index, tag)) = attachment_preview(images, text) else {
-        return String::new();
-    };
-    let target = &images[index];
-    let name = Path::new(target)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| target.clone());
-    let mut label = format!("{tag} {name}");
-    if let Ok(metadata) = std::fs::metadata(target) {
-        label.push_str(glyphs::sep());
-        label.push_str(&human_bytes(metadata.len()));
-    }
+    let label = numbers
+        .iter()
+        .map(|number| format!("[image {number}]"))
+        .collect::<Vec<_>>()
+        .join(" ");
     truncate(&label, width)
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    let value = bytes as f64;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if value < KIB * KIB {
-        format!("{:.1} KiB", value / KIB)
-    } else {
-        format!("{:.1} MiB", value / (KIB * KIB))
-    }
 }
 
 /// Prompt height: at least [`super::editor::PROMPT_ROWS`] content rows plus the
