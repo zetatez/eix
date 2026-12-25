@@ -49,7 +49,7 @@ or 256. A config reload or daemon restart returns it to the configured value.
 `list_agents` returns the parent's children with their ids, names, live status and agent type, so a
 parallel batch does not need to remember ids. `followup_task` sends an idle child another turn and
 returns its answer as a tool result; the child keeps its own history and workspace, so a follow-up
-is cheaper than a fresh spawn. It refuses a child that is still running (use `agent_message` to
+is cheaper than a fresh spawn. It refuses a child that is still running (use `send_message` to
 queue into that turn) and a session the parent did not spawn.
 
 ## 3. Depth and concurrency

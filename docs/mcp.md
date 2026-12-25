@@ -97,12 +97,12 @@ after `tool_search` discovers them, and only when a server is configured:
 
 | Tool | Purpose |
 | --- | --- |
-| `mcp_list_resources` | List resources, optionally filtered by server; `templates` lists RFC 6570 templates |
-| `mcp_read_resource` | Read one URI |
-| `mcp_prompt` | `action=list` lists prompt templates; `action=get` fetches one with arguments |
+| `mcp action=list_resources` | List resources, optionally filtered by server; `templates` lists RFC 6570 templates |
+| `mcp action=read_resource` | Read one URI |
+| `mcp action=list_prompts` / `action=get_prompt` | List prompt templates or fetch one with arguments |
 
 For a resource template the caller expands `{var}` first, then reads the URI with
-`mcp_read_resource`.
+`mcp action=read_resource`.
 
 ## 5. Observability
 

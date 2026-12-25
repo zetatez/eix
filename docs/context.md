@@ -116,7 +116,7 @@ This content lands in the "instructions" sector and is preserved ahead of conver
 | `/compact` | Compress the conversation into a summary once, now; takes no arguments |
 | `/effort` | Change the reasoning-effort level, which shifts output length per turn |
 
-The model can also call the `new_context` tool. It takes effect at the start of the next turn: the
+The model can also call the `context action=new` tool. It takes effect at the start of the next turn: the
 daemon writes a `ContextCleared` boundary before that turn's prompt, so earlier messages stay in the
 transcript and are simply no longer sent. The current turn keeps its history, which means the model
 does not lose the record of the call it just made. Use it when the next step needs only a

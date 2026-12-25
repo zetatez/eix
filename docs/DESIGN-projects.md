@@ -159,7 +159,7 @@ route(task, project):
      ② affinity > 0 且忙、写集重叠       -> 投该 session 的队列（保上下文，串行）
      ③ 全部候选忙、写集不重叠           -> 给最佳候选开同目录 companion session 并行
      ④ affinity = 0 且有无冲突空闲 session -> 投递（共享主 worktree）
-     ⑤ 无可用/无不冲突候选              -> 留在 Queued；项目没有 worker 时由协调者 spawn_worker
+     ⑤ 无可用/无不冲突候选              -> 留在 Queued；项目没有 worker 时协调者用 `spawn_task(worker: true)` 建 worker
      ⑥ coordinator 永不被投递
 ```
 
@@ -280,8 +280,8 @@ struct Task {
 **协调者转发，不做二次判断**。worker 进入审批/提问时，协调者会收到一次 `Act` 唤醒，唤醒文本
 直接带上卡片的 kind、持有者 `session_id`、卡片 id、工具摘要，以及问题的选项。协调者可以：
 
-- 用 `answer_approval {session_id, approval_id, decision, reason?, hunks?}` 原样转交用户的答复；
-- 用 `answer_question {session_id, input_id, answers}` 原样转交用户的选择。
+- 用 `answer {action: "approval", session_id, approval_id, decision, reason?, hunks?}` 原样转交用户的答复；
+- 用 `answer {action: "question", session_id, input_id, answers}` 原样转交用户的选择。
 
 这两个工具只是 `approval.respond` / `input.respond` 的薄包装，参数用**持有者的** session id，
 所以卡片仍然只有一个来源：在 worker 处回答和在协调者处回答解析的是同一个 pending 请求。
@@ -302,8 +302,7 @@ struct Task {
   可搜索、可开 pane、可对话；不再按 agent 规则隐藏。
 - **完整工具面 + 路由优先**：协调者和普通 session 拿到同一套工具（编辑、shell、web、
   图片、`tool_search` 等），另加路由工具 `spawn_task` / `route_task` / `cancel_task` /
-  `list_tasks` / `task_report` / `update_task` / `spawn_worker` / `report` /
-  `answer_approval` / `answer_question`。能力齐全才能读懂报告、解除阻塞、回收卡住的任务；
+  `list_tasks` / `task_report` / `update_task` / `report` / `answer`（`spawn_task(worker: true)` 负责建 worker）。能力齐全才能读懂报告、解除阻塞、回收卡住的任务；
   但它的职责是路由而不是亲自执行。role prompt 要求：先理解并拆解用户需求，把独立任务在
   **一轮内并发派发**，用户的每条新指令都变成任务，而不是排在协调者自己的工具调用之后；
   读取也是工作：需要事实才能写任务时先派只读探针，探针与独立任务同轮并发，协调者只消费
@@ -333,7 +332,7 @@ struct Task {
   `spawn_task` 失败不留下行；同一标题 + 同一 write set（或同一 `conflict_group` + 同一
   write set）+ 同一 `depends_on` 的未完成任务直接返回既有 id，重复提交不会让任务板单调增长。
   write set 为空的提交不按标题去重——共享标题不足以证明是同一件事。`cancel_task`
-  取消 queued/running 任务并释放租约。`list_tasks` 让板面可查询，`spawn_worker` 在没有
+  取消 queued/running 任务并释放租约。`list_tasks` 让板面可查询，`spawn_task(worker: true)` 在没有
   worker 时补一个空闲 session。
 - **验收命令随任务走**：`spawn_task` / `update_task` 接受 `commands`，持久化在 `Task` 上，
   注入 worker prompt 的 "Verification commands" 段；prompt 同时要求 worker 结束时报告
@@ -377,7 +376,7 @@ struct Task {
   完成或失败说成成功；报告里带 PNG 路径时必须把图片嵌进该任务的小结。任务头同时带上 daemon
   解析出的 `mode` 与来源，协调者按它汇报，不能从自己的 Plan 模式推断 worker 也是 plan。
   干净 `Done` 的唤醒是 **report-only turn**：daemon 通过 `report_only_turns` 记录该 turn，
-  代码直接拒绝 `list_tasks`、`route_task`、`update_task`、`cancel_task`、`spawn_worker`，以及
+  代码直接拒绝 `list_tasks`、`route_task`、`update_task`、`cancel_task`，以及
   没有写集的 `spawn_task`（这种任务只是对已交付结果再做一轮检查），只能把已有报告转述给用户
   后结束。报告揭示了真实后续工作时仍可 `spawn_task`，但必须声明写集；这样新增工作与二次验证
   被区分开。写集越界、失败、取消则走可决策的 `Act` 唤醒，仍可在检查证据后派生后续任务。
