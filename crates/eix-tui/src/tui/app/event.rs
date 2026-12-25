@@ -1194,6 +1194,9 @@ impl App {
                         None
                     };
                 self.mcp_servers.clone_from(&servers);
+                // The daemon's full list carries each enabled server's real
+                // tool count, so nothing listed here is still "connecting".
+                self.mcp_connecting.clear();
                 // The full list carries the daemon's truth for every server;
                 // remember it so a later failed optimistic toggle can roll
                 // back to what the daemon last confirmed.
@@ -1203,7 +1206,7 @@ impl App {
                 }
                 if self.picker.as_ref().map(|picker| picker.kind) == Some(PickerKind::Mcp) {
                     if let Some(picker) = &mut self.picker {
-                        picker.set_items(mcp_picker_items(&servers));
+                        picker.set_items(mcp_picker_items(&servers, &self.mcp_connecting));
                         picker.loading = false;
                     }
                     let filtered = self.filtered_items();
@@ -1262,6 +1265,12 @@ impl App {
                         {
                             row.enabled = enabled;
                         }
+                        // Enabling is only the config flag; the connection is
+                        // confirmed by the next `mcp.list`, so the row keeps
+                        // showing `connect`. Disabling needs no connection.
+                        if !enabled {
+                            self.mcp_connecting.remove(&name);
+                        }
                         self.status = format!(
                             "mcp: {name} {}",
                             if enabled { "enabled" } else { "disabled" }
@@ -1278,12 +1287,13 @@ impl App {
                         {
                             row.enabled = previous;
                         }
+                        self.mcp_connecting.remove(&name);
                         self.status = format!("mcp: {name} toggle failed: {err}");
                     }
                 }
                 if self.picker.as_ref().map(|picker| picker.kind) == Some(PickerKind::Mcp) {
                     if let Some(picker) = &mut self.picker {
-                        picker.set_items(mcp_picker_items(&self.mcp_servers));
+                        picker.set_items(mcp_picker_items(&self.mcp_servers, &self.mcp_connecting));
                     }
                     let filtered = self.filtered_items();
                     let selected = highlighted

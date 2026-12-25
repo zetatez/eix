@@ -40,6 +40,7 @@ impl App {
             mcp_servers: Vec::new(),
             mcp_pending: HashMap::new(),
             mcp_confirmed: HashMap::new(),
+            mcp_connecting: HashSet::new(),
             sessions: Vec::new(),
             projects: Vec::new(),
             project_counts: Vec::new(),

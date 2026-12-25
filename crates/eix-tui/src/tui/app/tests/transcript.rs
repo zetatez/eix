@@ -2111,6 +2111,13 @@ fn right_aligned_blocks_match_the_left_margin_on_a_wide_pane() {
     );
 }
 
+fn mcp_row_detail(app: &App, name: &str) -> Option<String> {
+    app.picker
+        .as_ref()
+        .and_then(|picker| picker.items.iter().find(|item| item.value == name))
+        .and_then(|item| item.detail.clone())
+}
+
 #[test]
 fn timeline_picker_numbers_image_only_messages() {
     let image = |blob: &str| {
@@ -2147,4 +2154,102 @@ fn timeline_picker_numbers_image_only_messages() {
         "{:?}",
         items.iter().map(|item| &item.label).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn mcp_picker_shows_connect_until_the_daemon_confirms_tools() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    open_mcp_picker(
+        &mut app,
+        &tx,
+        &mut rx,
+        vec![mcp_server("files", true), mcp_server("search", false)],
+    );
+
+    // Direct construction: connecting wins over the stale tool count and the
+    // other row keeps its count.
+    let connecting: HashSet<String> = ["files".to_string()].into_iter().collect();
+    let items = super::super::mcp_picker_items(&app.mcp_servers, &connecting);
+    assert_eq!(items[0].detail.as_deref(), Some("connect"));
+    assert_eq!(items[1].detail.as_deref(), Some("disabled"));
+    let items = super::super::mcp_picker_items(&app.mcp_servers, &HashSet::new());
+    assert_eq!(items[0].detail.as_deref(), Some("2 tool(s)"));
+
+    // The user-visible bug: an enabled server with a stale `tools: 0` must
+    // read `connect` while connecting, and only show `0 tool(s)` once the
+    // daemon confirms the count; a server with tools=5 keeps its count.
+    let mut stale = mcp_server("playwright", true);
+    stale.tools = 0;
+    let mut five = mcp_server("github", true);
+    five.tools = 5;
+    let confirmed = vec![stale.clone(), five.clone()];
+    let connecting: HashSet<String> = ["playwright".to_string()].into_iter().collect();
+    let items = super::super::mcp_picker_items(&confirmed, &connecting);
+    assert_eq!(items[0].detail.as_deref(), Some("connect"));
+    assert_eq!(items[1].detail.as_deref(), Some("5 tool(s)"));
+    let items = super::super::mcp_picker_items(&confirmed, &HashSet::new());
+    assert_eq!(items[0].detail.as_deref(), Some("0 tool(s)"));
+    assert_eq!(items[1].detail.as_deref(), Some("5 tool(s)"));
+
+    // Space enables `search`: the row says `connect`, never `0 tool(s)`.
+    app.picker.as_mut().unwrap().query = "sea".into();
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert_eq!(mcp_row_detail(&app, "search").as_deref(), Some("connect"));
+    assert_ne!(mcp_row_detail(&app, "search").as_deref(), Some("0 tool(s)"));
+
+    // The debounce send plus the daemon's receipt keep the row in `connect`
+    // until a full `mcp.list` carries real tool counts.
+    app.flush_mcp_toggles_at(Instant::now() + MCP_WINDOW, &tx);
+    app.handle_event(
+        Event::McpToggled {
+            name: "search".into(),
+            enabled: true,
+            error: None,
+        },
+        &tx,
+    );
+    assert_eq!(mcp_row_detail(&app, "search").as_deref(), Some("connect"));
+
+    // Disabling shows `disabled`, not `connect`.
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert_eq!(mcp_row_detail(&app, "search").as_deref(), Some("disabled"));
+
+    // A full daemon list with tools=3 replaces `connect` with the real count.
+    let mut confirmed = mcp_server("search", true);
+    confirmed.tools = 3;
+    app.handle_event(Event::Mcp(vec![mcp_server("files", true), confirmed]), &tx);
+    assert_eq!(mcp_row_detail(&app, "search").as_deref(), Some("3 tool(s)"));
+
+    // Disable, confirm it, enable again (row shows `connect`), then fail that
+    // receipt: the rollback to the confirmed disabled state drops `connect`.
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert_eq!(mcp_row_detail(&app, "search").as_deref(), Some("disabled"));
+    app.handle_event(
+        Event::McpToggled {
+            name: "search".into(),
+            enabled: false,
+            error: None,
+        },
+        &tx,
+    );
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert!(mcp_enabled(&app, "search"));
+    assert_eq!(mcp_row_detail(&app, "search").as_deref(), Some("connect"));
+    app.handle_event(
+        Event::McpToggled {
+            name: "search".into(),
+            enabled: true,
+            error: Some("daemon down".into()),
+        },
+        &tx,
+    );
+    assert!(
+        !mcp_enabled(&app, "search"),
+        "rolls back to confirmed disabled"
+    );
+    assert_eq!(mcp_row_detail(&app, "search").as_deref(), Some("disabled"));
+    assert_ne!(mcp_row_detail(&app, "search").as_deref(), Some("connect"));
 }

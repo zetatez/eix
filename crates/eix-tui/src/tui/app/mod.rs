@@ -2855,6 +2855,10 @@ pub struct App {
     /// The last enabled state the daemon confirmed for each MCP server; used
     /// to roll a failed optimistic toggle back.
     mcp_confirmed: HashMap<String, bool>,
+    /// Servers optimistically enabled whose connection and tool count the
+    /// daemon has not confirmed yet. Their picker row says `connect` instead
+    /// of a stale `0 tool(s)` until the next `mcp.list` carries real numbers.
+    mcp_connecting: HashSet<String>,
     sessions: Vec<Session>,
     /// Projects reported by the daemon. Empty when the daemon predates
     /// projects, in which case `/projects` falls back to grouping by cwd.
@@ -3863,7 +3867,10 @@ fn diff_header_path(rest: &str) -> Option<String> {
     rest.rsplit_once(" b/").map(|(_, path)| path.to_string())
 }
 
-fn mcp_picker_items(servers: &[eix_core::McpServerInfo]) -> Vec<PickerItem> {
+fn mcp_picker_items(
+    servers: &[eix_core::McpServerInfo],
+    connecting: &HashSet<String>,
+) -> Vec<PickerItem> {
     servers
         .iter()
         .map(|server| {
@@ -3871,6 +3878,8 @@ fn mcp_picker_items(servers: &[eix_core::McpServerInfo]) -> Vec<PickerItem> {
                 "disabled".to_string()
             } else if server.error.is_some() {
                 "error".to_string()
+            } else if connecting.contains(&server.name) {
+                "connect".to_string()
             } else {
                 format!("{} tool(s)", server.tools)
             };

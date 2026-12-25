@@ -664,8 +664,16 @@ impl App {
                     {
                         row.enabled = enabled;
                     }
+                    // Until the daemon confirms the connection, the row shows
+                    // `connect` rather than the stale tool count from before
+                    // the toggle.
+                    if enabled {
+                        self.mcp_connecting.insert(name.clone());
+                    } else {
+                        self.mcp_connecting.remove(&name);
+                    }
                     if let Some(picker) = &mut self.picker {
-                        picker.set_items(mcp_picker_items(&self.mcp_servers));
+                        picker.set_items(mcp_picker_items(&self.mcp_servers, &self.mcp_connecting));
                     }
                     self.mcp_pending
                         .insert(name.clone(), (enabled, Instant::now()));
