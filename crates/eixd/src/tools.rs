@@ -255,8 +255,6 @@ const TOOL_SPECS: &[ToolSpec] = &[
         .parallel()
         .optional()
         .shared(),
-    // Read-only and bounded; children benefit from the same line window.
-    ToolSpec::new("read_file").subagent().parallel().shared(),
     ToolSpec::new("use_skill").subagent().planning(),
     ToolSpec::new("update_plan").subagent().chat().shared(),
     ToolSpec::new("get_context_remaining")
@@ -752,8 +750,10 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "exec_command",
-            "Run a shell command for search, builds, tests and analysis; use read_file for source \
-             and apply_patch for edits. Independent read-only commands in one response run in \
+            "Run a shell command for search, reads, builds, tests and analysis; prefer `rg`/`rg --files` \
+             (much faster than grep) or `grep`/`find`/`ls` to locate files and match text, and read \
+             ranges with `sed -n 'a,bp'`, `nl` or `head`/`tail` instead of `cat` on large files. \
+             Use apply_patch for edits. Independent read-only commands in one response run in \
              parallel. Returns output or a session id for a still-running command: never rerun a \
              command that returned a session id, continue with write_stdin instead. Large output \
              keeps the start and end. Quote paths with spaces; put `--` before names starting \
@@ -801,23 +801,6 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "path": {"type": "string", "description": "Workspace-relative image path."},
                     "detail": {"type": "string", "enum": ["high", "original"], "description": "Image detail (default high)."}
-                },
-                "required": ["path"]
-            }),
-        ),
-        ToolDefinition::function(
-            "read_file",
-            "Read a workspace text file with 1-indexed line numbers; prefer it over `cat`/`sed`. \
-             When the location is unknown, search with exec_command `rg` first, then read the \
-             needed range in one call (`limit` up to 2000) rather than dumping the whole file. \
-             `offset` (default 1) and `limit` (default 800) select a window; continue from the \
-             reported next line. Refuses binary files, secret paths and files over 8 MiB.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative or absolute file path."},
-                    "offset": {"type": "integer", "minimum": 1, "description": "First line to return (default 1)."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return (default 800)."}
                 },
                 "required": ["path"]
             }),
@@ -1221,8 +1204,6 @@ const TOOL_NAME_ALIASES: &[(&str, &str)] = &[
     ("run_command", "exec_command"),
     ("run_shell", "exec_command"),
     ("terminal", "exec_command"),
-    ("read", "read_file"),
-    ("view_file", "read_file"),
     ("patch", "apply_patch"),
     ("apply_diff", "apply_patch"),
     ("stdin", "write_stdin"),
@@ -1379,15 +1360,6 @@ fn normalize_tool_arguments(tool: &str, object: &mut serde_json::Map<String, Val
             take_alias(object, "yield_time_ms", &["yieldTimeMs", "yield_time"]);
             take_alias(object, "timeout_ms", &["timeoutMs", "timeout"]);
             take_alias(object, "max_output_tokens", &["maxOutputTokens"]);
-        }
-        "read_file" => {
-            take_alias(
-                object,
-                "path",
-                &["file_path", "filePath", "file", "filename"],
-            );
-            take_alias(object, "offset", &["start_line", "startLine"]);
-            take_alias(object, "limit", &["line_count", "lineCount"]);
         }
         "write_stdin" => {
             take_alias(
@@ -1602,12 +1574,6 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             let id = optional_string(args, "task_id").unwrap_or_default();
             format!("task_report {}", truncate(id, 12))
         }
-        "read_file" => format!(
-            "read_file {}",
-            optional_string(args, "path")
-                .or_else(|| optional_string(args, "file_path"))
-                .unwrap_or_default()
-        ),
         "update_task" => {
             let id = optional_string(args, "task_id").unwrap_or_default();
             format!("update_task {}", truncate(id, 12))
@@ -4365,106 +4331,6 @@ pub fn resolve_path_in(cwd: &Path, raw: &str, config: &Config) -> Result<PathBuf
     resolve_path_inner(cwd, raw, Some(config))
 }
 
-const MAX_READ_FILE_BYTES: u64 = 8 * 1024 * 1024;
-const DEFAULT_READ_FILE_LINES: usize = 800;
-const MAX_READ_FILE_CHARS: usize = 60_000;
-const MAX_READ_LINE_CHARS: usize = 2_000;
-
-/// Read one workspace text file.
-///
-/// The result is line-numbered and bounded. `offset`/`limit` follow the
-/// Codex `read_file` vocabulary; `start_line` and `file_path` remain accepted
-/// so older prompts and coordinator calls keep working.
-pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
-    let raw = args
-        .get("path")
-        .or_else(|| args.get("file_path"))
-        .and_then(Value::as_str)
-        .context("read_file needs a path")?;
-    if eix_core::path_is_secret(raw) {
-        bail!("refusing to read a secret path: {raw}");
-    }
-    let path = resolve_path_in(cwd, raw, config)?;
-    let meta = std::fs::metadata(&path).with_context(|| {
-        let mut message = format!("cannot read {}", path.display());
-        if let Some(hint) = suggest_relative_path(cwd, raw) {
-            message.push_str(&format!("; did you mean {hint}?"));
-        }
-        message
-    })?;
-    if !meta.is_file() {
-        bail!("{} is not a regular file; use exec_command", path.display());
-    }
-    if meta.len() > MAX_READ_FILE_BYTES {
-        bail!(
-            "{} is {} bytes; the read_file limit is {MAX_READ_FILE_BYTES}",
-            path.display(),
-            meta.len()
-        );
-    }
-    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    if bytes.iter().take(8192).any(|byte| *byte == 0) {
-        bail!(
-            "{} looks binary; use view_image for images or exec_command for other formats",
-            path.display()
-        );
-    }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| anyhow!("{} is not valid UTF-8; use exec_command", path.display()))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    let start = args
-        .get("offset")
-        .or_else(|| args.get("start_line"))
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .max(1) as usize;
-    let limit = args
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_READ_FILE_LINES as u64)
-        .clamp(1, 2_000) as usize;
-    if total == 0 {
-        return Ok(format!("{} is empty", display(&path, cwd)));
-    }
-    if start > total {
-        return Ok(format!(
-            "{} has {total} line(s); offset {start} is past the end",
-            display(&path, cwd)
-        ));
-    }
-    let end = start.saturating_add(limit).saturating_sub(1).min(total);
-    let mut out = String::new();
-    let mut used = 0usize;
-    for (index, line) in lines.iter().enumerate().take(end).skip(start - 1) {
-        let mut line = *line;
-        if line.chars().count() > MAX_READ_LINE_CHARS {
-            line = &line[..line
-                .char_indices()
-                .nth(MAX_READ_LINE_CHARS)
-                .map(|(index, _)| index)
-                .unwrap_or(line.len())];
-        }
-        let rendered = format!("{}\t{}\n", index + 1, line.trim_end());
-        if used + rendered.chars().count() > MAX_READ_FILE_CHARS {
-            out.push_str(&format!(
-                "[output stopped after {MAX_READ_FILE_CHARS} chars; pass offset={} to continue]\n",
-                index + 1
-            ));
-            return Ok(out);
-        }
-        used += rendered.chars().count();
-        out.push_str(&rendered);
-    }
-    if end < total {
-        out.push_str(&format!(
-            "[showing lines {start}-{end} of {total}; pass offset={} to continue]\n",
-            end + 1
-        ));
-    }
-    Ok(out)
-}
-
 fn resolve_path_inner(cwd: &Path, raw: &str, config: Option<&Config>) -> Result<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -4592,57 +4458,6 @@ fn display(path: &Path, cwd: &Path) -> String {
     relative.to_string_lossy().replace('\\', "/")
 }
 
-/// Nearest existing sibling for a path that does not exist. Reads and shell
-/// errors are the usual place a model guesses a filename, and a one-line hint
-/// is cheaper than another failed round trip. Scans only the immediate parent
-/// so a miss on a huge tree stays cheap.
-fn suggest_relative_path(cwd: &Path, raw: &str) -> Option<String> {
-    let target = Path::new(raw);
-    let name = target.file_name()?.to_string_lossy().to_string();
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let dir = match parent {
-        Some(parent) => cwd.join(parent),
-        None => cwd.to_path_buf(),
-    };
-    let mut best: Option<(usize, String)> = None;
-    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-        let candidate = entry.file_name().to_string_lossy().to_string();
-        let distance = edit_distance(&name, &candidate);
-        // One keystroke of slop per eight characters keeps "main.rs" from
-        // matching every sibling while still catching transpositions.
-        if distance > (name.chars().count() / 8).max(1) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(best, _)| distance < *best) {
-            let display_path = match parent {
-                Some(parent) => parent.join(&candidate).display().to_string(),
-                None => candidate,
-            };
-            best = Some((distance, display_path));
-        }
-    }
-    best.map(|(_, path)| path)
-}
-
-fn edit_distance(left: &str, right: &str) -> usize {
-    let right: Vec<char> = right.to_lowercase().chars().collect();
-    let mut previous: Vec<usize> = (0..=right.len()).collect();
-    let mut current = vec![0usize; right.len() + 1];
-    for (i, left_char) in left.to_lowercase().chars().enumerate() {
-        current[0] = i + 1;
-        for (j, right_char) in right.iter().enumerate() {
-            let cost = usize::from(left_char != *right_char);
-            current[j + 1] = (previous[j + 1] + 1)
-                .min(current[j] + 1)
-                .min(previous[j] + cost);
-        }
-        std::mem::swap(&mut previous, &mut current);
-    }
-    previous[right.len()]
-}
-
 fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
@@ -4653,8 +4468,8 @@ pub(crate) fn output_is_truncated(text: &str) -> bool {
     text.contains("truncated in the middle")
         || text.contains("[output truncated:")
         || text.contains("output stopped after")
-        // `read_file` closes a bounded window with a continuation hint; the
-        // rest of the file is not in the result.
+        // A bounded window closes with a continuation hint; the rest of the
+        // file is not in the result.
         || text.contains("[showing lines ")
 }
 
@@ -4871,9 +4686,9 @@ mod tests {
         let tokens = crate::context::estimate_tool_schema_tokens(&definitions());
         // Every request pays for these schemas. Keep room for a few additions,
         // but fail before descriptions drift back into paragraphs. Adding
-        // first-class read_file moved this from 2,500;
         // list_agents/followup_task/new_context moved it from 3,100; the three
-        // goals tools and curr_time/sleep/wait_for_environment reach 3,670.
+        // goals tools and curr_time/sleep/wait_for_environment reach 3,670; removing
+        // read_file lowered it again.
         assert!(tokens < 3_800, "built-in tool schemas are {tokens} tokens");
     }
 
@@ -4920,7 +4735,6 @@ mod tests {
             "write_stdin",
             "exec_command",
             "tool_search",
-            "read_file",
             "use_skill",
         ] {
             assert!(names.contains(&tool.to_string()), "{tool}: {names:?}");
@@ -4979,60 +4793,6 @@ mod tests {
                 "{command} must fail the read-only classifier"
             );
         }
-    }
-
-    #[test]
-    fn read_file_returns_a_bounded_line_window() {
-        let cwd = temp_cwd("read-file");
-        std::fs::write(cwd.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
-        let output = read_file(
-            &json!({"path": "a.txt", "offset": 2, "limit": 2}),
-            &cwd,
-            &Config::default(),
-        )
-        .unwrap();
-        assert!(output.contains("2\ttwo"), "{output}");
-        assert!(output.contains("3\tthree"), "{output}");
-        assert!(!output.contains("4\tfour"), "{output}");
-        assert!(output.contains("offset=4"), "{output}");
-        // The continuation marker is structured metadata, not just prose: the
-        // tool result reports it was truncated.
-        assert!(output_is_truncated(&output));
-
-        // Without an explicit limit the window defaults to 800 lines and
-        // points at the next unseen line.
-        let long: String = (1..=801).map(|line| format!("line {line}\n")).collect();
-        std::fs::write(cwd.join("long.txt"), long).unwrap();
-        let output = read_file(&json!({"path": "long.txt"}), &cwd, &Config::default()).unwrap();
-        assert!(output.contains("800\tline 800"), "{output}");
-        assert!(!output.contains("801\tline 801"), "{output}");
-        assert!(output.contains("offset=801"), "{output}");
-
-        // A secret path is refused before any bytes are read.
-        std::fs::write(cwd.join(".env"), "TOKEN=1\n").unwrap();
-        assert!(read_file(&json!({"path": ".env"}), &cwd, &Config::default()).is_err());
-    }
-
-    #[test]
-    fn read_file_suggests_a_nearby_name_when_the_path_is_missing() {
-        let cwd = temp_cwd("read-file-suggest");
-        std::fs::create_dir_all(cwd.join("src")).unwrap();
-        std::fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
-        let err = read_file(
-            &json!({"path": "src/main.rs.bak"}),
-            &cwd,
-            &Config::default(),
-        )
-        .unwrap_err()
-        .to_string();
-        // A missing file still gets the nearest sibling, not the whole tree.
-        assert!(err.contains("cannot read"), "{err}");
-        std::fs::write(cwd.join("boot.rs"), "fn boot() {}\n").unwrap();
-        let err = read_file(&json!({"path": "boo.rs"}), &cwd, &Config::default())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("did you mean boot.rs"), "{err}");
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]
@@ -6390,6 +6150,46 @@ mod tests {
     }
 
     #[test]
+    fn read_file_is_gone_from_every_tool_list() {
+        // Shell-first: reading and searching are plain exec_command work now.
+        assert!(!is_known("read_file"), "read_file must not be a known tool");
+        assert!(definitions()
+            .iter()
+            .all(|tool| tool.function.name != "read_file"));
+        assert!(turn_definitions(true)
+            .iter()
+            .all(|tool| tool.function.name != "read_file"));
+        assert!(turn_definitions(false)
+            .iter()
+            .all(|tool| tool.function.name != "read_file"));
+        assert!(chat_definitions()
+            .iter()
+            .all(|tool| tool.function.name != "read_file"));
+        assert!(subagent_definitions(true)
+            .iter()
+            .all(|tool| tool.function.name != "read_file"));
+        assert!(coordinator_definitions_for(true, true)
+            .iter()
+            .all(|tool| tool.function.name != "read_file"));
+        // `read` was its alias; canonicalization must leave it untouched.
+        let mut call = test_call("read", r#"{"file_path":"a.txt"}"#);
+        repair_tool_call(&mut call);
+        assert_eq!(call.function.name, "read");
+        // Calling it lands on the plain unknown-tool error at dispatch.
+        let outcome = tokio::runtime::Runtime::new().unwrap().block_on(execute_in(
+            "read_file",
+            &json!({"path": "a.txt"}),
+            Path::new("."),
+            &Config::default(),
+            None,
+            None,
+            false,
+        ));
+        assert!(!outcome.ok);
+        assert_eq!(outcome.output, "unknown tool \"read_file\"");
+    }
+
+    #[test]
     fn goal_tools_are_registered_with_their_required_parameters() {
         let definitions = definitions();
         let find = |name: &str| {
@@ -7144,10 +6944,12 @@ mod tests {
         repair_tool_call(&mut call);
         assert_eq!(call.function.name, "exec_command");
 
+        // `read` was read_file's alias; with read_file gone it stays unknown
+        // and its arguments are left untouched.
         let mut call = test_call("read", r#"{"file_path":"a.txt"}"#);
         repair_tool_call(&mut call);
-        assert_eq!(call.function.name, "read_file");
-        assert_eq!(call.function.arguments, r#"{"path":"a.txt"}"#);
+        assert_eq!(call.function.name, "read");
+        assert_eq!(call.function.arguments, r#"{"file_path":"a.txt"}"#);
 
         let mut call = test_call("mcp__server__read", r#"{"path":"x"}"#);
         repair_tool_call(&mut call);

@@ -369,8 +369,8 @@ impl Daemon {
 
     /// Execute a built-in that needs daemon state. The concurrent read-only
     /// path and the sequential fallback both go through this, so a batched
-    /// `read_file`/`exec_command` behaves exactly like a single call (process
-    /// registry, sandboxing, output formatting, limits).
+    /// `exec_command` behaves exactly like a single call (process registry,
+    /// sandboxing, output formatting, limits).
     /// Returning `None` means the caller should use `tools::execute_in`.
     pub(super) async fn builtin_outcome(
         &self,
@@ -380,41 +380,6 @@ impl Daemon {
         cancel: &crate::cancel::Cancel,
     ) -> Option<tools::ToolOutcome> {
         match tool {
-            "read_file" => {
-                let started = std::time::Instant::now();
-                let session = match self.require_session(session_id) {
-                    Ok(session) => session,
-                    Err(err) => {
-                        return Some(tools::ToolOutcome {
-                            ok: false,
-                            output: format!("{err:#}"),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        })
-                    }
-                };
-                let config = self.tool_config(&session);
-                let cwd = session.cwd.clone();
-                let args = args.clone();
-                // Reading is synchronous. Running it on a runtime worker
-                // stalls unrelated sessions' streams, so keep the blocking
-                // pass off the async scheduler.
-                let result =
-                    tokio::task::spawn_blocking(move || tools::read_file(&args, &cwd, &config))
-                        .await
-                        .unwrap_or_else(|err| Err(anyhow::anyhow!("file tool task failed: {err}")));
-                Some(match result {
-                    Ok(output) => tools::ToolOutcome {
-                        ok: true,
-                        output,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                    },
-                    Err(err) => tools::ToolOutcome {
-                        ok: false,
-                        output: format!("{err:#}"),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                    },
-                })
-            }
             // `tools::execute_in` starts a bare child process; the daemon
             // registry owns sessions, sandboxing, output truncation and the
             // read cache. Use it on both paths.
@@ -2247,7 +2212,7 @@ impl Daemon {
         Ok(Escalated::Retried(outcome))
     }
 
-    pub(super) fn finish_cancelled(
+    pub(super) async fn finish_cancelled(
         &self,
         session_id: &str,
         turn_id: &str,
@@ -2279,11 +2244,12 @@ impl Daemon {
             "turn_id": turn_id,
             "cancelled": true,
             "error": Value::Null,
-        }));
+        }))
+        .await;
         Ok(())
     }
 
-    pub(super) fn fail_turn(&self, session_id: &str, turn_id: &str, message: &str) {
+    pub(super) async fn fail_turn(&self, session_id: &str, turn_id: &str, message: &str) {
         if let Ok(event) = self.store.append_event(
             session_id,
             EventKind::Error,
@@ -2305,7 +2271,8 @@ impl Daemon {
             "turn_id": turn_id,
             "cancelled": false,
             "error": message,
-        }));
+        }))
+        .await;
     }
 }
 

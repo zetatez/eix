@@ -29,7 +29,7 @@ Markdown with frontmatter:
 ---
 name: release-notes
 description: Turn a git log into release notes. Use for "release notes" or "changelog".
-allowed_tools: ["exec_command", "read_file"]
+allowed_tools: ["exec_command"]
 ---
 
 # Release notes

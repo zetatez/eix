@@ -107,7 +107,7 @@ pub fn assess_tool(
     mcp_known: bool,
 ) -> RiskAssessment {
     match tool {
-        "lsp" | "view_image" | "read_file" => {
+        "lsp" | "view_image" => {
             let raw = args
                 .get("path")
                 .or_else(|| args.get("file_path"))

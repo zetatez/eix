@@ -1807,7 +1807,7 @@ fn report_only_denies(tool: &str, args: &Value) -> bool {
             .and_then(Value::as_array)
             .is_none_or(|paths| paths.is_empty()),
         "list_tasks" | "route_task" | "update_task" | "cancel_task" | "spawn_worker"
-        | "read_file" | "exec_command" => true,
+        | "exec_command" => true,
         _ => false,
     }
 }
@@ -1903,7 +1903,6 @@ mod tests {
             "update_task",
             "cancel_task",
             "spawn_worker",
-            "read_file",
             "exec_command",
         ] {
             assert!(report_only_denies(tool, &json!({})), "{tool}");

@@ -19,7 +19,7 @@ async fn skills_are_listed_in_the_prompt_and_loadable_with_use_skill_body() -> a
     std::fs::create_dir_all(dir.join(".claude/skills/audit"))?;
     std::fs::write(
         dir.join(".claude/skills/audit/SKILL.md"),
-        "---\ndescription: Claude-compatible audit\nallowed-tools: read_file\n---\nAudit the workspace.\n",
+        "---\ndescription: Claude-compatible audit\nallowed-tools: exec_command\n---\nAudit the workspace.\n",
     )?;
 
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -100,7 +100,7 @@ async fn skills_expand_arguments_and_enforce_allowed_tools_body() -> anyhow::Res
     std::fs::create_dir_all(dir.join(".eix/skills/locked"))?;
     std::fs::write(
         dir.join(".eix/skills/locked/SKILL.md"),
-        "---\ndescription: locked workflow\nallowed-tools: read_file\n---\nDo $ARGUMENTS ($1 / $2).\n",
+        "---\ndescription: locked workflow\nallowed-tools: exec_command\n---\nDo $ARGUMENTS ($1 / $2).\n",
     )?;
 
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
