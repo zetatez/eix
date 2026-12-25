@@ -10,7 +10,8 @@
 //! `resources/read`, `prompts/list` and `prompts/get`. Change notifications
 //! (`notifications/*/list_changed`) mark the cached catalog dirty and are
 //! applied on the next operation. Resources and prompts are exposed through
-//! read-only `mcp_*` tools rather than becoming one tool per item.
+//! the read-only `mcp` tool (`action=list_resources|read_resource|list_prompts|get_prompt`)
+//! rather than becoming one tool per item.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -28,10 +29,6 @@ use tokio::sync::Mutex;
 
 /// Prefix every MCP tool name shares, so the daemon can recognize and route it.
 pub const PREFIX: &str = "mcp__";
-
-pub const LIST_RESOURCES: &str = "mcp_list_resources";
-pub const READ_RESOURCE: &str = "mcp_read_resource";
-pub const PROMPT: &str = "mcp_prompt";
 
 /// One tool advertised by an MCP server.
 #[derive(Debug, Clone)]
@@ -58,7 +55,7 @@ pub struct McpResource {
 
 /// A parameterized resource template advertised by an MCP server. Callers
 /// expand the RFC 6570 `uriTemplate` and read the result with
-/// `mcp_read_resource`.
+/// `mcp(action=read_resource)`.
 #[derive(Debug, Clone)]
 pub struct McpResourceTemplate {
     pub server: String,
