@@ -594,7 +594,6 @@ fn render_activity(
 #[derive(Default)]
 struct ActivityCounts {
     thoughts: usize,
-    reads: usize,
     searches: usize,
     commands: usize,
     edits: usize,
@@ -615,9 +614,6 @@ impl ActivityCounts {
         let mut parts = Vec::new();
         if self.thoughts > 0 {
             parts.push(count_label(self.thoughts, "thought", "thoughts"));
-        }
-        if self.reads > 0 {
-            parts.push(count_label(self.reads, "read", "reads"));
         }
         if self.searches > 0 {
             parts.push(count_label(self.searches, "search", "searches"));
@@ -660,7 +656,6 @@ fn activity_counts(blocks: &[Collected], activity: Activity) -> ActivityCounts {
                 }
             }
             Block::Tool(tool) => match tool.tool.as_str() {
-                "read_file" => counts.reads += 1,
                 "apply_patch" => counts.edits += 1,
                 "exec_command" => counts.commands += 1,
                 "web_search" | "web_fetch" | "tool_search" | "lsp" => counts.searches += 1,
@@ -6596,7 +6591,8 @@ mod tests {
             text.contains("Activity ·"),
             "missing activity summary: {text}"
         );
-        assert!(text.contains("1 read"), "{text}");
+        assert!(text.contains("1 tool call"), "{text}");
+        assert!(!text.contains("1 read"), "read_file is gone: {text}");
         assert!(text.contains("the file is fine"), "{text}");
         assert!(
             !text.contains("checking the file"),
