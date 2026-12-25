@@ -2293,8 +2293,8 @@ fn assistant_turn(
         }
     }
     out.push_rendered(rendered);
-    for attachment in attachments {
-        push_image_attachment(out, attachment, width, theme, base);
+    for (index, attachment) in attachments.iter().enumerate() {
+        push_image_attachment(out, attachment, index + 1, width, theme, base);
     }
     out.blank();
 }
@@ -2304,6 +2304,7 @@ fn assistant_turn(
 fn push_image_attachment(
     out: &mut Transcript,
     attachment: &ImageAttachment,
+    number: usize,
     width: usize,
     theme: Theme,
     base: Option<&Path>,
@@ -2314,7 +2315,7 @@ fn push_image_attachment(
         out.push(
             Line::from(vec![
                 Span::raw(BODY_INDENT),
-                Span::styled(format!("[image] {}", image_label(attachment)), dim(theme)),
+                Span::styled(format!("[image {number}]"), dim(theme)),
             ]),
             None,
         );
@@ -2370,14 +2371,6 @@ fn render_attachment(
         math_image::render_file(Path::new(&attachment.path), base, cols, None)
     } else {
         None
-    }
-}
-
-fn image_label(attachment: &ImageAttachment) -> &str {
-    if attachment.path.is_empty() {
-        "inline image"
-    } else {
-        &attachment.path
     }
 }
 
@@ -4629,7 +4622,7 @@ fn push_thumbnail(
 }
 
 /// Thumbnail rows for user attachments inside a chat bubble. Attachments that
-/// cannot be decoded keep the old `[image] path` line.
+/// cannot be decoded keep a numbered `[image N]` placeholder line.
 fn thumbnail_rows(
     images: &[ImageAttachment],
     width: usize,
@@ -4638,10 +4631,10 @@ fn thumbnail_rows(
 ) -> (Vec<Line<'static>>, Vec<math_image::Placement>) {
     let mut lines = Vec::new();
     let mut placements = Vec::new();
-    for attachment in images {
+    for (index, attachment) in images.iter().enumerate() {
         let Some(image) = render_attachment(attachment, width, base) else {
             lines.push(Line::from(Span::styled(
-                format!("[image] {}", image_label(attachment)),
+                format!("[image {}]", index + 1),
                 Style::default().fg(comment(theme)),
             )));
             continue;
@@ -4946,11 +4939,13 @@ mod tests {
         let text = all_text(&out);
         // No terminal graphics service in unit tests: both images keep a
         // one-line label instead of vanishing with the empty text.
-        assert!(text.contains("[image] inline image"), "{text}");
-        assert!(
-            text.contains("[image] https://example.test/a.png"),
-            "{text}"
-        );
+        // Undrawable attachments keep numbered placeholders in image order,
+        // never the old `[image] inline image` / `[image] path` forms.
+        assert!(text.contains("[image 1]"), "{text}");
+        assert!(text.contains("[image 2]"), "{text}");
+        assert!(!text.contains("[image]"), "{text}");
+        assert!(!text.contains("inline image"), "{text}");
+        assert!(!text.contains("https://example.test/a.png"), "{text}");
     }
 
     #[test]
@@ -4972,7 +4967,9 @@ mod tests {
             None,
         );
         let text = all_text(&out);
-        assert!(text.contains("[image] inline image"), "{text}");
+        assert!(text.contains("[image 1]"), "{text}");
+        assert!(!text.contains("[image]"), "{text}");
+        assert!(!text.contains("inline image"), "{text}");
         assert!(!text.contains("QUJD"), "base64 must stay hidden: {text}");
     }
 

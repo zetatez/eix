@@ -1700,10 +1700,14 @@ impl PluginToolCallResult {
     /// blocks become a short placeholder until the TUI renders them.
     pub fn to_text(&self) -> String {
         let mut out = Vec::new();
+        let mut images = 0usize;
         for block in &self.content {
             match block {
                 ContentBlock::Text { text } => out.push(text.clone()),
-                ContentBlock::Image { mime, .. } => out.push(format!("[image {mime}]")),
+                ContentBlock::Image { .. } => {
+                    images += 1;
+                    out.push(format!("[image {images}]"));
+                }
                 ContentBlock::Resource { uri, title, .. } => out.push(match title {
                     Some(title) => format!("[resource {title} <{uri}>]"),
                     None => format!("[resource <{uri}>]"),
@@ -2488,6 +2492,32 @@ mod tests {
             is_error: false,
         };
         assert_eq!(result.to_text(), "hello\n[diff a.rs]");
+    }
+
+    #[test]
+    fn tool_result_numbers_image_blocks_without_the_mime() {
+        let result = PluginToolCallResult {
+            ok: true,
+            content: vec![
+                ContentBlock::Image {
+                    mime: "image/png".into(),
+                    blob: "a".into(),
+                },
+                ContentBlock::Text {
+                    text: "between".into(),
+                },
+                ContentBlock::Image {
+                    mime: "image/jpeg".into(),
+                    blob: "b".into(),
+                },
+            ],
+            structured: None,
+            is_error: false,
+        };
+        let text = result.to_text();
+        assert_eq!(text, "[image 1]\nbetween\n[image 2]");
+        assert!(!text.contains("image/png"), "{text}");
+        assert!(!text.contains("image/jpeg"), "{text}");
     }
 
     #[test]

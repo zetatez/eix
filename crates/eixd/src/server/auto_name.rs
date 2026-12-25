@@ -5,6 +5,19 @@ use super::*;
 /// has usually moved to.
 const PERIODIC_TRANSCRIPT_EXCHANGES: usize = 3;
 
+/// Placeholder text for an image-only user message in the naming transcript:
+/// one `[image N]` tag per attached image, in attachment order.
+pub(super) fn image_placeholder(images: &[ImageAttachment]) -> String {
+    if images.is_empty() {
+        "[image 1]".to_string()
+    } else {
+        (1..=images.len())
+            .map(|number| format!("[image {number}]"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 impl Daemon {
     /// Name the session, or re-name it once the configured gap has passed.
     ///
@@ -42,7 +55,7 @@ impl Daemon {
                         continue;
                     };
                     let text = if message.text.trim().is_empty() {
-                        "[image]".to_string()
+                        image_placeholder(&message.images)
                     } else {
                         cap_text(message.text.trim(), 1_500)
                     };
@@ -190,4 +203,27 @@ pub(super) fn naming_due(
     // before the feature carries `initial` and is left alone: it may hold a name
     // the user typed.
     session.name_source == eix_core::NameSource::Auto && config.due(completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_only_messages_get_numbered_placeholders() {
+        let image = |path: &str| ImageAttachment {
+            path: path.to_string(),
+            mime: "image/png".into(),
+            data: String::new(),
+            blob: None,
+            bytes: Some(3),
+        };
+        assert_eq!(image_placeholder(&[]), "[image 1]");
+        assert_eq!(image_placeholder(&[image("a.png")]), "[image 1]");
+        assert_eq!(
+            image_placeholder(&[image("a.png"), image("b.png")]),
+            "[image 1] [image 2]"
+        );
+        assert!(!image_placeholder(&[image("a.png")]).contains("[image]"));
+    }
 }

@@ -2110,3 +2110,41 @@ fn right_aligned_blocks_match_the_left_margin_on_a_wide_pane() {
         "the bubble leaves {left_gap} cells on both sides: {rendered}"
     );
 }
+
+#[test]
+fn timeline_picker_numbers_image_only_messages() {
+    let image = |blob: &str| {
+        serde_json::json!({
+            "path": "",
+            "mime": "image/png",
+            "data": "",
+            "blob": blob,
+            "bytes": 3
+        })
+    };
+    let events = vec![
+        SessionEvent::new(
+            "s1",
+            1,
+            EventKind::UserMessage,
+            serde_json::json!({"text": "", "images": [image("a"), image("b")]}),
+        ),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::UserMessage,
+            serde_json::json!({"text": "   ", "images": []}),
+        ),
+    ];
+    let items = super::super::timeline_picker_items(&events);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].detail.as_deref(), Some("[image 1]"));
+    assert_eq!(items[1].detail.as_deref(), Some("[image 1] [image 2]"));
+    assert!(
+        items
+            .iter()
+            .all(|item| item.label.contains("[image 1]") && !item.label.contains("[image]")),
+        "{:?}",
+        items.iter().map(|item| &item.label).collect::<Vec<_>>()
+    );
+}

@@ -1505,7 +1505,8 @@ TUI 在 transcript 中把 user 附件、assistant Markdown 里的本地图片、
 `data:image/...;base64,...` 内联图片，以及 provider 原生返回的 image part 渲染为终端缩略图
 （Kitty / Sixel / iTerm2）。远程 `http(s)` 图片由后台线程下载（15 秒超时、单张 32 MiB 上限），
 渲染路径只读内存缓存并在下载完成后重排，不会联网阻塞界面；没有图形协议或图片无法解码时
-保留文字占位（`[image] path`，内联图片为 `[image] inline image`）。provider 返回的内联
+保留编号文字占位（按该消息/附件列表的 1-based 顺序为 `[image 1]`、`[image 2]`…）。
+provider 返回的内联
 base64 直接写入 assistant 事件，URL 形式保留为链接。
 
 图片按 OpenAI 多模态 `content` 数组（`text` + `image_url` data URL）发送。原始字节存在

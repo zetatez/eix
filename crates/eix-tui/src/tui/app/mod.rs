@@ -3281,11 +3281,18 @@ fn timeline_picker_items(events: &[SessionEvent]) -> Vec<PickerItem> {
             let payload = UserMessagePayload::deserialize(&event.payload).ok()?;
             let text = payload.text.trim();
             let preview = if text.is_empty() {
-                "[image]".to_string()
+                if payload.images.is_empty() {
+                    "[image 1]".to_string()
+                } else {
+                    (1..=payload.images.len())
+                        .map(|number| format!("[image {number}]"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
             } else {
                 text.chars().take(4_000).collect()
             };
-            let first = preview.lines().next().unwrap_or("[image]");
+            let first = preview.lines().next().unwrap_or("[image 1]");
             Some(
                 PickerItem::new(event.seq.to_string())
                     .with_label(format!(
