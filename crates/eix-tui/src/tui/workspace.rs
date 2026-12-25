@@ -36,6 +36,8 @@ pub enum WorkspaceLayout {
     /// One master pane below a row of the remaining panes.
     #[serde(alias = "main-bottom")]
     Buttom,
+    /// All panes in one row of columns with geometrically shrinking widths.
+    Columns,
     #[default]
     Fibonacci,
 }
@@ -289,6 +291,7 @@ mod tests {
             (WorkspaceLayout::StackHori, "stack-hori"),
             (WorkspaceLayout::StackVert, "stack-vert"),
             (WorkspaceLayout::Buttom, "buttom"),
+            (WorkspaceLayout::Columns, "columns"),
         ] {
             let active = ActiveWorkspace {
                 sessions: vec!["s1".into()],

@@ -564,12 +564,12 @@ with your terminal, check `[theme] preset` first and switch to a `dark-*` preset
 
 `[layout] enabled` chooses which pane layouts are available and the order `Space l` cycles
 through them. The list is both the enabled set and the walk order; names are matched
-case-insensitively and `_` works in place of `-`. All nine layouts are enabled by default, in
+case-insensitively and `_` works in place of `-`. All ten layouts are enabled by default, in
 this order; the first entry is also the layout a fresh launch starts in:
 
 ```toml
 [layout]
-enabled = ["buttom", "fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal"]
+enabled = ["buttom", "fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal", "columns"]
 ```
 
 `fibonacci` and `fibonacci-diagonal` are the two tilings: the first spirals the panes inward,
@@ -577,7 +577,9 @@ the second gives every pane the top-left half of what remains. `grid` lays panes
 grid, `stack-hori` and `stack-vert` put one master pane across the top and split the rest of the
 body into rows or columns, `buttom` flips that stack so the master stays pane 1 but sits below
 a single row of the other sessions, `hacker` cascades overlapping cards, `tabby` shows one session
-below a tab strip, and `horizontal` is a single column.
+below a tab strip, `horizontal` is a single column, and `columns` (also `/layout-columns`) puts
+every pane in one row of columns filling the full height, with widths shrinking geometrically
+from left to right (2 columns split the width, 3 columns share it 4:2:1, 4 columns 8:4:2:1).
 
 Remove entries to disable those layouts. For example, this keeps only tabby and horizontal:
 
@@ -591,7 +593,7 @@ disabled one shows a message instead. The other layouts (`fibonacci-diagonal`, `
 `stack-hori`, `stack-vert`, `buttom`) have no direct key and are reached with `Space l` or by
 configuring the list. Leaving the list out, or giving an empty or all-unknown list, keeps every
 layout in the default order `buttom, fibonacci, fibonacci-diagonal, grid, stack-hori, stack-vert,
-hacker, tabby, horizontal`. The first enabled entry is the startup default; a saved workspace
+hacker, tabby, horizontal, columns`. The first enabled entry is the startup default; a saved workspace
 layout wins over it, and a saved layout that is disabled falls back to the first enabled entry.
 Unknown names are ignored with a warning.
 

@@ -2594,6 +2594,7 @@ impl Default for LayoutConfig {
                 "hacker".to_string(),
                 "tabby".to_string(),
                 "horizontal".to_string(),
+                "columns".to_string(),
             ],
         }
     }
@@ -7986,6 +7987,7 @@ snapshots = false
                 "hacker",
                 "tabby",
                 "horizontal",
+                "columns",
             ]
         );
 

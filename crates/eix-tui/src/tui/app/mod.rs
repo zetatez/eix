@@ -2747,6 +2747,9 @@ enum PaneLayout {
     /// dwm's `layout_hacker`: equally sized cards cascading from the top-left,
     /// with the focused card on top.
     Hacker,
+    /// All panes in one row of columns; each column fills the height and the
+    /// widths shrink geometrically from left to right (2:1, 4:2:1, ...).
+    Columns,
 }
 
 impl PaneLayout {
@@ -2761,6 +2764,7 @@ impl PaneLayout {
             Self::StackVert => "stack-vert",
             Self::Buttom => "buttom",
             Self::Hacker => "hacker",
+            Self::Columns => "columns",
         }
     }
 
@@ -2777,6 +2781,7 @@ impl PaneLayout {
             "stack-vert" | "stack-vertical" => Some(Self::StackVert),
             "buttom" | "main-bottom" | "bottom-master" => Some(Self::Buttom),
             "hacker" => Some(Self::Hacker),
+            "columns" | "column" | "columns-only" | "col" => Some(Self::Columns),
             _ => None,
         }
     }
@@ -2795,6 +2800,7 @@ impl PaneLayout {
             Self::Hacker,
             Self::Tabby,
             Self::Horizontal,
+            Self::Columns,
         ]
     }
 
@@ -2809,6 +2815,7 @@ impl PaneLayout {
             Self::StackVert => WorkspaceLayout::StackVert,
             Self::Buttom => WorkspaceLayout::Buttom,
             Self::Hacker => WorkspaceLayout::Hacker,
+            Self::Columns => WorkspaceLayout::Columns,
         }
     }
 
@@ -2823,6 +2830,7 @@ impl PaneLayout {
             WorkspaceLayout::StackVert => Self::StackVert,
             WorkspaceLayout::Buttom => Self::Buttom,
             WorkspaceLayout::Hacker => Self::Hacker,
+            WorkspaceLayout::Columns => Self::Columns,
         }
     }
 }
@@ -5398,6 +5406,66 @@ fn pane_borders(areas: &[Rect], index: usize) -> Borders {
     borders
 }
 
+/// All-columns layout: every pane sits in one row of columns filling the
+/// full height, with geometrically shrinking widths from left to right
+/// (weights 2^(n-1), 2^(n-2), ..., 1). Column boundaries are rounded
+/// cumulatively so the widths always sum to `area.width`; every visible
+/// column keeps at least 1 cell (extra panes beyond `area.width` are dropped,
+/// since one cell cannot be split further).
+fn columns_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![area];
+    }
+    let width = usize::from(area.width);
+    if width == 0 {
+        return (0..count)
+            .map(|_| Rect::new(area.x, area.y, 0, area.height))
+            .collect();
+    }
+    let visible = count.min(width);
+    let mut widths = vec![0usize; visible];
+    if visible <= 40 {
+        // u64 holds 2^40, so the exact geometric weights fit without overflow.
+        let total: u64 = (1u64 << visible) - 1;
+        let mut cumulative = 0u64;
+        let mut previous_end = 0usize;
+        for (index, width_slot) in widths.iter_mut().enumerate() {
+            let weight = 1u64 << (visible - 1 - index);
+            cumulative += weight;
+            let end = ((width as u64 * cumulative + total / 2) / total) as usize;
+            *width_slot = end - previous_end;
+            previous_end = end;
+        }
+    } else {
+        // Pathological column counts: one cell each, and the remainder goes
+        // to the widest (leftmost) column so every column still fits.
+        widths.fill(1);
+        widths[0] += width - visible;
+    }
+    // Every visible column must keep at least one cell. When rounding leaves a
+    // trailing column empty, shrink the widest earlier column that can spare
+    // it (leftmost first), never letting any column drop below 1.
+    for index in 0..visible {
+        while widths[index] == 0 {
+            let Some(donor) = (0..index).find(|&earlier| widths[earlier] > 1) else {
+                break;
+            };
+            widths[donor] -= 1;
+            widths[index] += 1;
+        }
+    }
+    let mut rects = Vec::with_capacity(visible);
+    let mut x = u32::from(area.x);
+    for width_slot in widths {
+        rects.push(Rect::new(x as u16, area.y, width_slot as u16, area.height));
+        x += width_slot as u32;
+    }
+    rects
+}
+
 fn layout_pane_rects(layout: PaneLayout, area: Rect, count: usize) -> Vec<Rect> {
     match layout {
         PaneLayout::Horizontal => horizontal_pane_rects(area, count),
@@ -5408,6 +5476,7 @@ fn layout_pane_rects(layout: PaneLayout, area: Rect, count: usize) -> Vec<Rect> 
         PaneLayout::StackVert => stack_pane_rects(area, count, false, false),
         PaneLayout::Buttom => stack_pane_rects(area, count, false, true),
         PaneLayout::Hacker => hacker_pane_rects(area, count),
+        PaneLayout::Columns => columns_pane_rects(area, count),
         PaneLayout::Tabby => vec![area],
     }
 }

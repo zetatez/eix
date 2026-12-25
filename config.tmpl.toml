@@ -613,12 +613,13 @@ preset = "inherit"
 
 # --- Layout -----------------------------------------------------------------
 # Enabled pane layouts and the order `Space l` cycles through them. Names are
-# matched case-insensitively and `_` works in place of `-`. All nine layouts
+# matched case-insensitively and `_` works in place of `-`. All ten layouts
 # are enabled by default, in this order; the first entry is also the layout a
 # fresh launch starts in. Omit the list to keep that default, or remove entries
-# to disable them.
+# to disable them. `columns` puts every pane in one row of columns whose widths
+# shrink geometrically from left to right (`/layout-columns`).
 [layout]
-enabled = ["buttom", "fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal"]
+enabled = ["buttom", "fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal", "columns"]
 
 # --- Keys -------------------------------------------------------------------
 # Overrides replace that action's defaults; a comma-separated value binds

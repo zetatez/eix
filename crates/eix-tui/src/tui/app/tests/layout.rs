@@ -510,6 +510,141 @@ fn layout_names_accept_void_spellings() {
         PaneLayout::from_name("main-bottom"),
         Some(PaneLayout::Buttom)
     );
+    assert_eq!(PaneLayout::from_name("columns"), Some(PaneLayout::Columns));
+    assert_eq!(PaneLayout::from_name("column"), Some(PaneLayout::Columns));
+    assert_eq!(
+        PaneLayout::from_name("columns_only"),
+        Some(PaneLayout::Columns)
+    );
+    assert_eq!(PaneLayout::Columns.label(), "columns");
+}
+
+#[test]
+fn columns_layout_puts_every_pane_in_one_row_with_shrinking_widths() {
+    let area = Rect::new(0, 0, 80, 20);
+    for (count, expected) in [
+        (1usize, vec![80u16]),
+        (2, vec![53, 27]),
+        (3, vec![46, 23, 11]),
+        (4, vec![43, 21, 11, 5]),
+        (5, vec![41, 21, 10, 5, 3]),
+    ] {
+        let rects = layout_pane_rects(PaneLayout::Columns, area, count);
+        assert_eq!(rects.len(), count, "count {count}");
+        assert_eq!(
+            rects.iter().map(|r| r.width).collect::<Vec<_>>(),
+            expected,
+            "count {count}"
+        );
+        assert_eq!(rects[0].x, 0);
+        for rect in &rects {
+            assert_eq!(rect.y, 0);
+            assert_eq!(rect.height, 20);
+        }
+        for pair in rects.windows(2) {
+            assert_eq!(pair[1].x, pair[0].x + pair[0].width, "count {count}");
+            assert!(
+                pair[1].width < pair[0].width,
+                "count {count}: widths must strictly shrink"
+            );
+        }
+        let last = rects.last().unwrap();
+        assert_eq!(last.x + last.width, 80, "count {count}");
+    }
+    assert!(layout_pane_rects(PaneLayout::Columns, area, 0).is_empty());
+}
+
+#[test]
+fn columns_layout_clamps_tiny_widths_and_drops_overflow_panes() {
+    // Narrow bodies keep every visible column >= 1 cell and sum to the width.
+    for (width, count, expected) in [
+        (8u16, 2usize, vec![5u16, 3]),
+        (8, 3, vec![5, 2, 1]),
+        (8, 4, vec![4, 2, 1, 1]),
+    ] {
+        let rects = layout_pane_rects(PaneLayout::Columns, Rect::new(0, 0, width, 6), count);
+        assert_eq!(rects.len(), count, "width {width} count {count}");
+        assert_eq!(rects.iter().map(|r| r.width).collect::<Vec<_>>(), expected);
+        assert!(rects.iter().all(|r| r.width >= 1 && r.height == 6));
+        assert_eq!(rects.iter().map(|r| r.width).sum::<u16>(), width);
+        for pair in rects.windows(2) {
+            assert_eq!(pair[1].x, pair[0].x + pair[0].width);
+        }
+    }
+    // More panes than cells: only the panes that fit one cell each remain.
+    let rects = layout_pane_rects(PaneLayout::Columns, Rect::new(0, 0, 3, 5), 5);
+    assert_eq!(rects.len(), 3, "overflow panes are dropped");
+    assert_eq!(
+        rects.iter().map(|r| r.width).collect::<Vec<_>>(),
+        vec![1, 1, 1]
+    );
+    assert_eq!(rects.iter().map(|r| r.width).sum::<u16>(), 3);
+    // Zero width never panics.
+    let rects = layout_pane_rects(PaneLayout::Columns, Rect::new(0, 0, 0, 5), 3);
+    assert_eq!(rects.len(), 3);
+    assert!(rects.iter().all(|r| r.width == 0));
+}
+
+#[test]
+fn columns_layout_renders_three_side_by_side_panes_with_borders() {
+    let mut app = app_with_panes(&["a", "b", "c"]);
+    app.layout = PaneLayout::Columns;
+    app.focused = 0;
+    let rendered = render_text(&mut app, 80, 20);
+    let areas = app.pane_areas.clone();
+    assert_eq!(areas.len(), 3);
+    assert_eq!(areas[0].width, 46);
+    assert_eq!(areas[1].width, 23);
+    assert_eq!(areas[2].width, 11);
+    assert_eq!(areas[0].x, 0);
+    assert_eq!(areas[1].x, 46);
+    assert_eq!(areas[2].x, 69);
+    // Same row and full pane height: the body sits below the status line and
+    // above the composer, so compare the panes against each other.
+    let row = areas[0].y;
+    let height = areas[0].height;
+    assert!(height > 0);
+    assert!(areas.iter().all(|a| a.y == row && a.height == height));
+    assert!(rendered.contains("session a"), "{rendered}");
+    assert!(rendered.contains("session b"), "{rendered}");
+    // The third pane is only 11 cells wide, so its title is truncated.
+    assert!(rendered.contains("3 □ ses…"), "{rendered}");
+    // All three panes share the top row. Adjacent panes share borders, so
+    // there is one outer top-left corner and one top-right corner per pane.
+    let top_row = rendered.lines().next().expect("first row");
+    assert_eq!(top_row.matches('┌').count(), 1, "{top_row}");
+    assert_eq!(top_row.matches('┐').count(), 3, "{top_row}");
+    // The first two titles fit on the shared top row; the narrow third pane
+    // shows its index badge and truncated name.
+    assert!(top_row.contains("session a"), "{top_row}");
+    assert!(top_row.contains("session b"), "{top_row}");
+    assert!(top_row.contains("3 □"), "third pane header: {top_row}");
+    let a_end = areas[0].x + areas[0].width;
+    let b_end = areas[1].x + areas[1].width;
+    assert!(areas[1].width < areas[0].width, "{areas:?}");
+    assert!(a_end <= b_end, "{areas:?}");
+}
+
+#[test]
+fn layout_columns_command_switches_layout() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["a", "b", "c"]);
+    app.run_action("layout-columns", &tx);
+    assert_eq!(app.layout, PaneLayout::Columns);
+    assert_eq!(app.status, "layout: columns");
+    // The alternate spelling works too.
+    app.run_action("layout-horizontal", &tx);
+    app.run_action("layout-column", &tx);
+    assert_eq!(app.layout, PaneLayout::Columns);
+}
+
+#[test]
+fn columns_is_last_in_default_order_and_buttom_stays_startup_default() {
+    let order = PaneLayout::default_order();
+    assert_eq!(order.len(), 10);
+    assert_eq!(order[0], PaneLayout::Buttom);
+    assert_eq!(order.last(), Some(&PaneLayout::Columns));
+    assert_eq!(App::new(None).layout, PaneLayout::Buttom);
 }
 
 #[test]
@@ -840,6 +975,7 @@ fn every_layout_renders_a_three_pane_session_set() {
         PaneLayout::StackVert,
         PaneLayout::Buttom,
         PaneLayout::Hacker,
+        PaneLayout::Columns,
     ] {
         let mut app = app_with_panes(&["a", "b", "c"]);
         app.layout = layout;

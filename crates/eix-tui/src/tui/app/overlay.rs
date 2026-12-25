@@ -2129,6 +2129,7 @@ impl App {
             "layout-stack-vert" => self.set_layout(PaneLayout::StackVert),
             "layout-buttom" | "layout-main-bottom" => self.set_layout(PaneLayout::Buttom),
             "layout-hacker" => self.set_layout(PaneLayout::Hacker),
+            "layout-columns" | "layout-column" => self.set_layout(PaneLayout::Columns),
             "layout-cycle" => self.cycle_layout(),
             "help" => self.open_help(),
             "quit" => {
