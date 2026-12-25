@@ -14,7 +14,7 @@
 //! name becomes a global placeholder and corrupts every later message.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::{Regex, RegexSet};
@@ -228,6 +228,11 @@ pub struct SecretRedactor {
     salt: String,
     to_placeholder: HashMap<String, String>,
     to_secret: HashMap<String, String>,
+    /// Secrets learned from ambiguous prose/colon assignments. They are still
+    /// hidden at the matched spot, but are not replaced across later messages,
+    /// because a common word like `config` or `query` would corrupt paths and
+    /// tool arguments everywhere.
+    local_only: HashSet<String>,
 }
 
 impl SecretRedactor {
@@ -236,6 +241,7 @@ impl SecretRedactor {
             salt: salt.into(),
             to_placeholder: HashMap::new(),
             to_secret: HashMap::new(),
+            local_only: HashSet::new(),
         }
     }
 
@@ -375,6 +381,9 @@ impl SecretRedactor {
         secrets.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
         let mut out = text.to_string();
         for (secret, placeholder) in secrets {
+            if self.local_only.contains(secret) {
+                continue;
+            }
             // A pathological credential such as `Option` must not turn every
             // occurrence of a common code token into a placeholder. The
             // original assignment is still redacted; only the global
@@ -470,8 +479,14 @@ impl SecretRedactor {
                     continue;
                 }
             }
+            let prefix = captures
+                .name("prefix")
+                .map(|prefix| prefix.as_str())
+                .unwrap_or_default();
+            let local_only =
+                is_plain_lowercase_word(value) && (prose || prefix.trim_end().ends_with(':'));
             out.push_str(&text[cursor..matched.start()]);
-            out.push_str(&self.placeholder_for(value));
+            out.push_str(&self.placeholder_for_scoped(value, !local_only));
             cursor = matched.end();
         }
         out.push_str(&text[cursor..]);
@@ -479,10 +494,17 @@ impl SecretRedactor {
     }
 
     fn placeholder_for(&mut self, secret: &str) -> String {
+        self.placeholder_for_scoped(secret, true)
+    }
+
+    fn placeholder_for_scoped(&mut self, secret: &str, global: bool) -> String {
         if is_placeholder(secret) {
             return secret.to_string();
         }
         if let Some(placeholder) = self.to_placeholder.get(secret) {
+            if global {
+                self.local_only.remove(secret);
+            }
             return placeholder.clone();
         }
         let mut hasher = Sha256::new();
@@ -499,6 +521,9 @@ impl SecretRedactor {
             .insert(secret.to_string(), placeholder.clone());
         self.to_secret
             .insert(placeholder.clone(), secret.to_string());
+        if !global {
+            self.local_only.insert(secret.to_string());
+        }
         placeholder
     }
 
@@ -661,7 +686,15 @@ fn is_code_like_secret(value: &str) -> bool {
         || value.starts_with('!')
         || value.starts_with('[')
         || value.starts_with('(')
+        || value.contains(['(', ')', '[', ']', '{', '}'])
         || value.contains("::")
+}
+
+/// Lowercase alphabetic words are common in prose (`api key: config uses ...`)
+/// and code (`tokens: query param`), so learning them as globally replaced
+/// secrets corrupts unrelated paths and tool arguments.
+fn is_plain_lowercase_word(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_lowercase())
 }
 
 /// True when an unquoted `key: value` match is really code syntax. The
@@ -1387,6 +1420,43 @@ struct Credentials {
         assert!(scrubbed.contains("\"token_count\":3"), "{scrubbed}");
         assert!(!scrubbed.contains("sk-live-abcdef1234567890"), "{scrubbed}");
         assert!(!scrubbed.contains("tok-abcdefgh"), "{scrubbed}");
+    }
+
+    #[test]
+    fn prose_colon_assignments_do_not_globally_replace_common_words() {
+        // `api key: config uses ...` and `tokens: query param ...` are prose,
+        // not credential assignments. Hiding the matched word is fine, but
+        // teaching the redactor that `config` or `query` is a secret corrupts
+        // paths and tool arguments in every later message.
+        let mut redactor = SecretRedactor::new("test-salt");
+        let line = redactor.redact("api key: config uses api_key_env = OPENAI_API_KEY");
+        assert!(!line.contains("config"), "{line}");
+        assert!(line.contains("{{eix_secret_"), "{line}");
+        assert_eq!(
+            redactor.redact("~/.config/eix/config.toml"),
+            "~/.config/eix/config.toml"
+        );
+
+        let mut redactor = SecretRedactor::new("test-salt");
+        let line = redactor.redact("gateway tokens: query param api_key");
+        assert!(line.contains("{{eix_secret_"), "{line}");
+        assert_eq!(
+            redactor.redact("event query task failed"),
+            "event query task failed"
+        );
+
+        // A real assignment in a strong form still promotes the same value to
+        // a process-wide secret.
+        redactor.redact("PASSWORD=query");
+        assert!(redactor.redact("query.toml").contains("{{eix_secret_"));
+    }
+
+    #[test]
+    fn code_call_expressions_are_not_learned_as_secrets() {
+        let mut redactor = SecretRedactor::new("test-salt");
+        let code = r#"config.server.token = Some("goal")"#;
+        assert_eq!(redactor.redact(code), code);
+        assert_eq!(redactor.redact(r#"Some("goal")"#), r#"Some("goal")"#);
     }
 
     #[test]
