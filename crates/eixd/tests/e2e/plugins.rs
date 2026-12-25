@@ -201,33 +201,33 @@ for line in sys.stdin:
         "{}",
         echo.payload["output"]
     );
-    assert!(tool_result("mcp_list_resources").payload["output"]
-        .as_str()
-        .unwrap()
-        .contains("file:///note"));
-    assert!(tool_result("mcp_read_resource").payload["output"]
-        .as_str()
-        .unwrap()
-        .contains("note body"));
-    let prompt_outputs: Vec<&str> = attached
+    let mcp_outputs: Vec<&str> = attached
         .events
         .iter()
-        .filter(|event| {
-            event.kind == EventKind::ToolResult && event.payload["tool"] == "mcp_prompt"
-        })
+        .filter(|event| event.kind == EventKind::ToolResult && event.payload["tool"] == "mcp")
         .map(|event| event.payload["output"].as_str().unwrap_or_default())
         .collect();
     assert!(
-        prompt_outputs
+        mcp_outputs
             .iter()
-            .any(|output| output.contains("review")),
-        "{prompt_outputs:?}"
+            .any(|output| output.contains("file:///note")),
+        "{mcp_outputs:?}"
     );
     assert!(
-        prompt_outputs
+        mcp_outputs
+            .iter()
+            .any(|output| output.contains("note body")),
+        "{mcp_outputs:?}"
+    );
+    assert!(
+        mcp_outputs.iter().any(|output| output.contains("review")),
+        "{mcp_outputs:?}"
+    );
+    assert!(
+        mcp_outputs
             .iter()
             .any(|output| output.contains("review this")),
-        "{prompt_outputs:?}"
+        "{mcp_outputs:?}"
     );
 
     daemon.abort();

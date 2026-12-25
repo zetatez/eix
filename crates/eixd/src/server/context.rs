@@ -333,9 +333,7 @@ impl Daemon {
                 break;
             }
             outcome = match tool {
-                "mcp_read_resource" | "mcp_list_resources" | "mcp_prompt" => {
-                    self.call_mcp_meta(tool, args).await
-                }
+                "mcp" => self.call_mcp_meta(args).await,
                 _ => {
                     tools::execute_in(
                         tool,
@@ -503,9 +501,6 @@ impl Daemon {
         // session already has a worktree. Creating a worktree mid-session used
         // to add the schema and rewrite the cached tool prefix; the tool itself
         // reports "cannot queue" when there is no worktree.
-        if !self.config.load().integration.enabled {
-            definitions.retain(|tool| tool.function.name != "ready");
-        }
         // Tool schemas are fixed request overhead. When they exceed the
         // configured share, drop plugin tools from the base request: they stay
         // discoverable through `tool_search`, which is cheaper than paying for

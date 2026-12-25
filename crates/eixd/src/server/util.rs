@@ -1088,10 +1088,7 @@ pub(super) fn needs_auto_name(session: &Session) -> bool {
 }
 
 pub(super) fn is_mcp_meta(tool: &str) -> bool {
-    matches!(
-        tool,
-        crate::mcp::LIST_RESOURCES | crate::mcp::READ_RESOURCE | crate::mcp::PROMPT
-    )
+    tool == "mcp"
 }
 
 /// Rank deferred tools with BM25 over their name and description. Ties keep

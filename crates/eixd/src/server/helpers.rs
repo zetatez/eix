@@ -16,16 +16,7 @@ pub(super) fn tool_call_elapsed_ms(started: Instant) -> u64 {
 /// deliberately absent: a failed or timed-out command may already have changed
 /// the workspace.
 pub(super) fn tool_retry_safe(tool: &str) -> bool {
-    matches!(
-        tool,
-        "web_fetch"
-            | "web_search"
-            | "lsp"
-            | "view_image"
-            | "mcp_read_resource"
-            | "mcp_list_resources"
-            | "mcp_prompt"
-    )
+    matches!(tool, "web_fetch" | "web_search" | "view_image" | "mcp")
 }
 
 /// Transient tool failures worth another attempt. This is intentionally
@@ -558,7 +549,7 @@ pub(super) fn command_of(call: &ToolCall) -> Option<String> {
 /// brace-expanded path list) is not evidence that an edit happened.
 pub(super) fn call_produces_change(call: &ToolCall, cwd: &Path) -> bool {
     match call.function.name.as_str() {
-        "apply_patch" | "ready" | "memory" => true,
+        "apply_patch" | "memory" => true,
         "write_stdin" => serde_json::from_str::<Value>(&call.function.arguments)
             .ok()
             .and_then(|args| args.get("chars").and_then(Value::as_str).map(str::to_owned))
@@ -574,8 +565,7 @@ pub(super) fn call_produces_change(call: &ToolCall, cwd: &Path) -> bool {
 /// inspection nor reset the streak.
 pub(super) fn call_is_inspection(call: &ToolCall, cwd: &Path) -> bool {
     match call.function.name.as_str() {
-        "view_image" | "lsp" | "web_fetch" | "web_search" | "mcp_read_resource" | "spawn_agent"
-        | "list_agents" => true,
+        "view_image" | "web_fetch" | "web_search" | "mcp" | "spawn_agent" | "list_agents" => true,
         "exec_command" => serde_json::from_str::<Value>(&call.function.arguments)
             .ok()
             .is_some_and(|args| command_is_parallel_readonly(&args, cwd)),

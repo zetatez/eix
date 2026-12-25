@@ -2072,7 +2072,7 @@ async fn a_coordinator_cannot_answer_another_projects_card_body() -> anyhow::Res
         .filter_map(|event| {
             serde_json::from_value::<eix_core::ToolResultPayload>(event.payload.clone()).ok()
         })
-        .filter(|payload| payload.tool == "answer_approval")
+        .filter(|payload| payload.tool == "answer")
         .collect();
     assert_eq!(results.len(), 2, "both calls must be refused: {results:#?}");
     assert!(results.iter().all(|payload| !payload.ok), "{results:#?}");

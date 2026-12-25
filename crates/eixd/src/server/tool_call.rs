@@ -254,6 +254,21 @@ impl Daemon {
                 decision.reason = reason;
             }
         }
+        // `request_permissions` only ever asks the user for extra access: the
+        // card is the tool. Force the ask so no mode, rule or classifier can
+        // auto-approve it; Full already runs unsandboxed and needs no card.
+        if tool == "request_permissions"
+            && mode != SessionMode::Full
+            && decision.action != PermissionAction::Deny
+        {
+            decision.action = PermissionAction::Ask;
+            decision.force_ask = true;
+            decision.reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "requests extra access outside the sandbox".to_string());
+        }
         let classifier_audit = self
             .classify_auto(&session, messages, tool, &args, &mut decision, cancel)
             .await;
@@ -321,8 +336,6 @@ impl Daemon {
                 Some("sub-agents cannot spawn further sub-agents (depth limit is 1)")
             } else if tool == "request_user_input" {
                 Some("sub-agents cannot ask the user questions")
-            } else if tool == "ready" {
-                Some("sub-agents cannot mark a worktree ready")
             } else if !tools::subagent_allowed(tool) {
                 Some("this tool is not available to sub-agents")
             } else {
@@ -542,18 +555,49 @@ impl Daemon {
                                 "state": existing.state.as_str(),
                                 "deduplicated": true,
                             }))?
-                        } else if self.project_worker_sessions(&project_id).await?.is_empty() {
-                            // Check capacity before inserting. A failure that
-                            // still left a row behind made "did it queue?" and
-                            // "did it fail?" indistinguishable, so the only
-                            // safe-looking reaction was a retry that added
-                            // another task every time.
-                            return Err(rpc(
-                                "no_worker",
-                                "the project has no worker session to assign the task to; \
-                                 create a worker session first",
-                            ));
                         } else {
+                            if self.project_worker_sessions(&project_id).await?.is_empty() {
+                                if args.get("worker").and_then(Value::as_bool).unwrap_or(false) {
+                                    // Merged from `spawn_worker`: create the
+                                    // worker session first so the task can
+                                    // dispatch.
+                                    let root = self
+                                        .store
+                                        .get_project(&project_id)?
+                                        .map(|project| PathBuf::from(project.root))
+                                        .ok_or_else(|| rpc("not_found", "unknown project"))?;
+                                    let name = args
+                                        .get("worker_name")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|name| !name.is_empty())
+                                        .unwrap_or("worker")
+                                        .to_string();
+                                    self.create_session(
+                                        eix_core::CreateSessionParams {
+                                            name: Some(name),
+                                            cwd: Some(root),
+                                            model: None,
+                                            worktree: Some(false),
+                                            mode: Some(eix_core::SessionMode::Build),
+                                            agent: None,
+                                        },
+                                        Origin::Local,
+                                    )
+                                    .await?;
+                                } else {
+                                    // Check capacity before inserting. A failure that
+                                    // still left a row behind made "did it queue?" and
+                                    // "did it fail?" indistinguishable, so the only
+                                    // safe-looking reaction was a retry that added
+                                    // another task every time.
+                                    return Err(rpc(
+                                        "no_worker",
+                                        "the project has no worker session to assign the task to; \
+                                         pass worker: true or create a worker session first",
+                                    ));
+                                }
+                            }
                             let task = self.create_task(params).await?;
                             let dispatched = match self
                                 .assign_task(eix_core::TaskAssignParams {
@@ -645,32 +689,54 @@ impl Daemon {
                             .collect();
                         serde_json::to_string(&json!({"tasks": rows}))?
                     }
-                    "task_report" => {
-                        let task_id = args
-                            .get("task_id")
-                            .and_then(Value::as_str)
-                            .context("task_report needs a task_id")?;
-                        let task = self
-                            .store
-                            .get_task(task_id)?
-                            .filter(|task| task.project_id == project_id)
-                            .ok_or_else(|| rpc("not_found", "unknown task"))?;
-                        serde_json::to_string(&json!({
-                            "task_id": task.id,
-                            "title": task.title,
-                            "state": task.state.as_str(),
-                            "attempts": task.attempts,
-                            "session_id": task.session_id,
-                            "blocked_reason": task.blocked_reason,
-                            "commands": task.commands,
-                            "write_set": task
-                                .write_set
-                                .iter()
-                                .map(|intent| intent.path.to_string_lossy().to_string())
-                                .collect::<Vec<_>>(),
-                            "report": task.result_summary,
-                        }))?
-                    }
+                    "task_report" => match args
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                    {
+                        "read" => {
+                            let task_id = args
+                                .get("task_id")
+                                .and_then(Value::as_str)
+                                .context("task_report action=read needs a task_id")?;
+                            let task = self
+                                .store
+                                .get_task(task_id)?
+                                .filter(|task| task.project_id == project_id)
+                                .ok_or_else(|| rpc("not_found", "unknown task"))?;
+                            serde_json::to_string(&json!({
+                                "task_id": task.id,
+                                "title": task.title,
+                                "state": task.state.as_str(),
+                                "attempts": task.attempts,
+                                "session_id": task.session_id,
+                                "blocked_reason": task.blocked_reason,
+                                "commands": task.commands,
+                                "write_set": task
+                                    .write_set
+                                    .iter()
+                                    .map(|intent| intent.path.to_string_lossy().to_string())
+                                    .collect::<Vec<_>>(),
+                                "report": task.result_summary,
+                            }))?
+                        }
+                        "status" => {
+                            let text = args
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .context("task_report action=status needs text")?;
+                            self.store.set_project_status(&project_id, text)?;
+                            format!("reported to project {project_id}")
+                        }
+                        other => {
+                            return Err(rpc(
+                                "invalid_params",
+                                format!(
+                                    "unknown task_report action {other:?}; use read or status"
+                                ),
+                            ))
+                        }
+                    },
                     "update_task" => {
                         let task_id = args
                             .get("task_id")
@@ -774,133 +840,109 @@ impl Daemon {
                             "state": updated.state.as_str(),
                         }))?
                     }
-                    "spawn_worker" => {
-                        let name = args
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or("worker")
-                            .to_string();
-                        let root = self
-                            .store
-                            .get_project(&project_id)?
-                            .map(|project| PathBuf::from(project.root))
-                            .ok_or_else(|| rpc("not_found", "unknown project"))?;
-                        let session = self
-                            .create_session(
-                                eix_core::CreateSessionParams {
-                                    name: Some(name),
-                                    cwd: Some(root),
-                                    model: None,
-                                    worktree: Some(false),
-                                    mode: Some(eix_core::SessionMode::Build),
-                                    agent: None,
-                                },
-                                Origin::Local,
-                            )
-                            .await?;
-                        serde_json::to_string(&json!({
-                            "session_id": session.id,
-                            "name": session.name,
-                        }))?
-                    }
-                    "answer_approval" => {
+                    "answer" => {
                         let target = args
                             .get("session_id")
                             .and_then(Value::as_str)
-                            .context("answer_approval needs a session_id")?;
+                            .context("answer needs a session_id")?;
                         self.require_project_worker(&project_id, target)?;
-                        let approval_id = args
-                            .get("approval_id")
+                        let action = args
+                            .get("action")
                             .and_then(Value::as_str)
-                            .context("answer_approval needs an approval_id")?;
-                        let decision = match args
-                            .get("decision")
-                            .and_then(Value::as_str)
-                            .unwrap_or("approve")
-                        {
-                            "approve" => eix_core::ApprovalDecision::Approve,
-                            "deny" => eix_core::ApprovalDecision::Deny,
-                            "always" => eix_core::ApprovalDecision::Always,
+                            .context("answer needs an action: approval or question")?;
+                        match action {
+                            "approval" => {
+                                let approval_id = args
+                                    .get("approval_id")
+                                    .and_then(Value::as_str)
+                                    .context("answer action=approval needs an approval_id")?;
+                                let decision = match args
+                                    .get("decision")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("approve")
+                                {
+                                    "approve" => eix_core::ApprovalDecision::Approve,
+                                    "deny" => eix_core::ApprovalDecision::Deny,
+                                    "always" => eix_core::ApprovalDecision::Always,
+                                    other => {
+                                        return Err(rpc(
+                                            "invalid_params",
+                                            format!("unknown decision {other:?}"),
+                                        ))
+                                    }
+                                };
+                                let hunks =
+                                    args.get("hunks").and_then(Value::as_array).map(|hunks| {
+                                        hunks
+                                            .iter()
+                                            .filter_map(Value::as_u64)
+                                            .map(|index| index as usize)
+                                            .collect::<Vec<_>>()
+                                    });
+                                let result = self
+                                    .respond_approval(eix_core::ApprovalRespondParams {
+                                        session_id: target.to_string(),
+                                        approval_id: approval_id.to_string(),
+                                        decision,
+                                        reason: args
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_string),
+                                        hunks,
+                                        scope: eix_core::ApprovalScope::Once,
+                                    })
+                                    .await?;
+                                serde_json::to_string(&json!({ "accepted": result.accepted }))?
+                            }
+                            "question" => {
+                                let input_id = args
+                                    .get("input_id")
+                                    .and_then(Value::as_str)
+                                    .context("answer action=question needs an input_id")?;
+                                let answers = args
+                                    .get("answers")
+                                    .and_then(Value::as_object)
+                                    .map(|answers| {
+                                        answers
+                                            .iter()
+                                            .map(|(id, values)| {
+                                                let values = values
+                                                    .as_array()
+                                                    .map(|values| {
+                                                        values
+                                                            .iter()
+                                                            .filter_map(Value::as_str)
+                                                            .map(str::to_string)
+                                                            .collect::<Vec<_>>()
+                                                    })
+                                                    .unwrap_or_default();
+                                                (id.clone(), values)
+                                            })
+                                            .collect::<std::collections::BTreeMap<_, _>>()
+                                    })
+                                    .unwrap_or_default();
+                                let result = self
+                                    .respond_input(eix_core::InputRespondParams {
+                                        session_id: target.to_string(),
+                                        input_id: input_id.to_string(),
+                                        answers,
+                                        option_index: None,
+                                    })
+                                    .await?;
+                                serde_json::to_string(&json!({ "accepted": result.accepted }))?
+                            }
                             other => {
                                 return Err(rpc(
                                     "invalid_params",
-                                    format!("unknown decision {other:?}"),
+                                    format!(
+                                        "unknown answer action {other:?}; use approval or question"
+                                    ),
                                 ))
                             }
-                        };
-                        let hunks = args.get("hunks").and_then(Value::as_array).map(|hunks| {
-                            hunks
-                                .iter()
-                                .filter_map(Value::as_u64)
-                                .map(|index| index as usize)
-                                .collect::<Vec<_>>()
-                        });
-                        let result = self
-                            .respond_approval(eix_core::ApprovalRespondParams {
-                                session_id: target.to_string(),
-                                approval_id: approval_id.to_string(),
-                                decision,
-                                reason: args
-                                    .get("reason")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string),
-                                hunks,
-                                scope: eix_core::ApprovalScope::Once,
-                            })
-                            .await?;
-                        serde_json::to_string(&json!({ "accepted": result.accepted }))?
+                        }
                     }
-                    "answer_question" => {
-                        let target = args
-                            .get("session_id")
-                            .and_then(Value::as_str)
-                            .context("answer_question needs a session_id")?;
-                        self.require_project_worker(&project_id, target)?;
-                        let input_id = args
-                            .get("input_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let answers = args
-                            .get("answers")
-                            .and_then(Value::as_object)
-                            .map(|answers| {
-                                answers
-                                    .iter()
-                                    .map(|(id, values)| {
-                                        let values = values
-                                            .as_array()
-                                            .map(|values| {
-                                                values
-                                                    .iter()
-                                                    .filter_map(Value::as_str)
-                                                    .map(str::to_string)
-                                                    .collect::<Vec<_>>()
-                                            })
-                                            .unwrap_or_default();
-                                        (id.clone(), values)
-                                    })
-                                    .collect::<std::collections::BTreeMap<_, _>>()
-                            })
-                            .unwrap_or_default();
-                        let result = self
-                            .respond_input(eix_core::InputRespondParams {
-                                session_id: target.to_string(),
-                                input_id: input_id.to_string(),
-                                answers,
-                                option_index: None,
-                            })
-                            .await?;
-                        serde_json::to_string(&json!({ "accepted": result.accepted }))?
-                    }
-                    _ => {
-                        let text = args
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .context("report needs text")?;
-                        self.store.set_project_status(&project_id, text)?;
-                        format!("reported to project {project_id}")
+                    other => {
+                        return Err(rpc("invalid_params", format!("unknown coordinator tool {other:?}")))
                     }
                 })
             }
@@ -928,35 +970,6 @@ impl Daemon {
                 session_id,
                 call,
                 ok,
-                false,
-                &output,
-                tool_call_elapsed_ms(started),
-            )?;
-            messages.push(ChatMessage::tool(call.id.clone(), output));
-            return Ok(());
-        }
-
-        // `get_context_remaining` reports the same budget the ledger trims to,
-        // so the model can decide to narrow its work before output is dropped.
-        if tool == "get_context_remaining" {
-            // Estimate against the batch's current messages (it includes the
-            // assistant step and any earlier results) instead of paying for the
-            // whole-prompt scan on every tool round.
-            let config = self.config.load();
-            let used_tokens =
-                estimate_messages_tokens_with_images(messages, config.context.image_tokens)
-                    + estimate_tool_schema_tokens(tools);
-            let remaining = context_budget.saturating_sub(used_tokens);
-            let output = json!({
-                "tokens_left": remaining,
-                "tokens_used": used_tokens,
-                "budget_tokens": context_budget,
-            })
-            .to_string();
-            self.record_tool_result(
-                session_id,
-                call,
-                true,
                 false,
                 &output,
                 tool_call_elapsed_ms(started),
@@ -1082,16 +1095,17 @@ impl Daemon {
         // change daemon state, not files, so they bypass approval like
         // `update_plan` and `memory`. The session is always the one running the
         // turn: a model-supplied session id is ignored.
-        if matches!(
-            tool,
-            "goals_get_goal" | "goals_create_goal" | "goals_update_goal"
-        ) {
-            let result = goal_tool_output(&self.store, session_id, tool, &args);
+        if tool == "goals" {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let result = goal_tool_output(&self.store, session_id, action, &args);
             let (ok, output, completed) = match result {
                 Ok((value, completed)) => (true, value.to_string(), completed),
                 Err(err) => (false, format!("{err:#}"), false),
             };
-            if ok && tool != "goals_get_goal" {
+            if ok && action != "get" {
                 if let Ok(Some(goal)) = self.store.goal(session_id) {
                     let payload = json!({ "session_id": session_id, "goal": goal });
                     self.emit_value("goal.updated", payload.clone());
@@ -1104,9 +1118,7 @@ impl Daemon {
                     let armed_again =
                         matches!(args.get("status").and_then(Value::as_str), Some("active"));
                     if goal.status == eix_core::GoalStatus::Active
-                        && (tool == "goals_create_goal"
-                            || args.get("objective").is_some()
-                            || armed_again)
+                        && (action == "create" || args.get("objective").is_some() || armed_again)
                     {
                         if let Ok(event) = self.store.append_event(
                             session_id,
@@ -1134,101 +1146,82 @@ impl Daemon {
             return Ok(());
         }
 
-        // Time and waiting only read the clock or observe cancellation: they
-        // change no workspace state, so they bypass approval like `update_plan`.
-        if matches!(tool, "curr_time" | "sleep" | "wait_for_environment") {
-            let result: Result<(String, bool)> = match tool {
-                "curr_time" => {
-                    let now = eix_core::now_ms();
-                    let local = chrono::Local::now().offset().local_minus_utc();
-                    Ok((tools::curr_time_payload(now, local).to_string(), true))
-                }
-                "sleep" => match tools::parse_sleep_ms(&args) {
-                    Err(err) => Err(err),
-                    Ok(ms) => {
-                        let (elapsed, interrupted) = tools::run_sleep(ms, cancel).await;
-                        Ok((
-                            json!({
-                                "duration_ms": ms,
-                                "elapsed_ms": elapsed,
-                                "interrupted": interrupted,
-                            })
-                            .to_string(),
-                            !interrupted,
-                        ))
-                    }
-                },
-                _ => {
-                    let id = args
-                        .get("environment_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    match tools::await_environment(
-                        id,
-                        || tools::environment_ready(id),
-                        std::time::Duration::from_millis(tools::ENVIRONMENT_WAIT_TIMEOUT_MS),
-                        cancel,
-                    )
-                    .await
-                    {
-                        Err(err) => Err(err),
-                        Ok(value) => {
-                            let interrupted = value["interrupted"].as_bool().unwrap_or(false);
-                            Ok((value.to_string(), !interrupted))
-                        }
-                    }
+        // `sleep` only observes cancellation: it changes no workspace state,
+        // so it bypasses approval like `update_plan`.
+        if tool == "sleep" {
+            let result = match tools::parse_sleep_ms(&args) {
+                Err(err) => Err(err),
+                Ok(ms) => {
+                    let (elapsed, interrupted) = tools::run_sleep(ms, cancel).await;
+                    Ok((
+                        json!({
+                            "duration_ms": ms,
+                            "elapsed_ms": elapsed,
+                            "interrupted": interrupted,
+                        })
+                        .to_string(),
+                        !interrupted,
+                    ))
                 }
             };
-            match result {
-                Err(err) => {
-                    let output = format!("{err:#}");
-                    self.record_tool_result(
-                        session_id,
-                        call,
-                        false,
-                        false,
-                        &output,
-                        tool_call_elapsed_ms(started),
-                    )?;
-                    messages.push(ChatMessage::tool(call.id.clone(), output));
-                    return Ok(());
-                }
-                Ok((output, ok)) => {
-                    self.record_tool_result(
-                        session_id,
-                        call,
-                        ok,
-                        false,
-                        &output,
-                        tool_call_elapsed_ms(started),
-                    )?;
-                    messages.push(ChatMessage::tool(call.id.clone(), output));
-                    return Ok(());
-                }
-            }
+            let (ok, output) = match result {
+                Err(err) => (false, format!("{err:#}")),
+                Ok((output, ok)) => (ok, output),
+            };
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
         }
 
-        // The model can mark its worktree ready without a shell approval. The
-        // queue still defers while this turn is running, then rebases/tests.
-        if tool == "ready" {
-            if session.origin == SessionOrigin::Agent {
-                let output = "sub-agents cannot mark a worktree ready".to_string();
-                self.record_tool_result(
-                    session_id,
-                    call,
+        // Context operations read the budget or schedule a fresh window for
+        // the next turn; both bypass approval like `update_plan`.
+        if tool == "context" {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .context("context needs an action: new or remaining")?;
+            let (ok, output) = match action {
+                "new" => {
+                    self.request_new_context(session_id);
+                    (
+                        true,
+                        "A new context window will start at your next turn: earlier messages \
+                         stay in the transcript but are no longer sent. Finish this turn \
+                         normally; no summary is needed."
+                            .to_string(),
+                    )
+                }
+                "remaining" => {
+                    // Estimate against the batch's current messages (it includes
+                    // the assistant step and any earlier results) instead of
+                    // paying for the whole-prompt scan on every tool round.
+                    let config = self.config.load();
+                    let used_tokens =
+                        estimate_messages_tokens_with_images(messages, config.context.image_tokens)
+                            + estimate_tool_schema_tokens(tools);
+                    let remaining = context_budget.saturating_sub(used_tokens);
+                    (
+                        true,
+                        json!({
+                            "tokens_left": remaining,
+                            "tokens_used": used_tokens,
+                            "budget_tokens": context_budget,
+                        })
+                        .to_string(),
+                    )
+                }
+                other => (
                     false,
-                    true,
-                    &output,
-                    tool_call_elapsed_ms(started),
-                )?;
-                messages.push(ChatMessage::tool(call.id.clone(), output));
-                return Ok(());
-            }
-            let output = match self.request_ready_inner(session_id, None, true).await {
-                Ok(state) => format!("queued for integration ({})", state.status.as_str()),
-                Err(err) => format!("cannot queue for integration: {err:#}"),
+                    format!("unknown context action {other:?}; use new or remaining"),
+                ),
             };
-            let ok = output.starts_with("queued for integration");
             self.record_tool_result(
                 session_id,
                 call,
@@ -1244,7 +1237,7 @@ impl Daemon {
         // Agent messaging and stopping only change daemon state, so they bypass the
         // approval card like `update_plan`. The relationship check keeps one
         // agent from messaging or stopping an unrelated session.
-        if tool == "agent_message" || tool == "stop_agent" {
+        if tool == "send_message" || tool == "interrupt_agent" {
             let output = self.agent_control(session_id, tool, &args).await;
             let ok = output.is_ok();
             let text = match output {
@@ -1263,30 +1256,30 @@ impl Daemon {
             return Ok(());
         }
 
-        // A fresh context window is a daemon state change, not a file write.
-        // It takes effect on the next turn so this turn keeps the history it
-        // is already using.
-        if tool == "new_context" {
-            self.request_new_context(session_id);
-            let output = "A new context window will start at your next turn: earlier messages \
-                          stay in the transcript but are no longer sent. Finish this turn \
-                          normally; no summary is needed."
-                .to_string();
+        // Sub-agent listing and follow-ups read or extend daemon state, so they
+        // bypass approval like `send_message`. `followup_task` runs the child's
+        // turn here and returns its answer in the tool result.
+        if tool == "wait_agent" {
+            let output = self
+                .wait_agent_outer(session_id, turn_id, call, &args)
+                .await;
+            let ok = output.is_ok();
+            let text = match output {
+                Ok(text) => text,
+                Err(err) => format!("{err:#}"),
+            };
             self.record_tool_result(
                 session_id,
                 call,
-                true,
+                ok,
                 false,
-                &output,
+                &text,
                 tool_call_elapsed_ms(started),
             )?;
-            messages.push(ChatMessage::tool(call.id.clone(), output));
+            messages.push(ChatMessage::tool(call.id.clone(), text));
             return Ok(());
         }
 
-        // Sub-agent listing and follow-ups read or extend daemon state, so they
-        // bypass approval like `agent_message`. `followup_task` runs the child's
-        // turn here and returns its answer in the tool result.
         if tool == "list_agents" || tool == "followup_task" {
             let output = if tool == "list_agents" {
                 self.list_agents(session_id)
@@ -1341,83 +1334,6 @@ impl Daemon {
             return self
                 .request_user_input(session_id, turn_id, call, &args, messages, cancel)
                 .await;
-        }
-
-        // Language-server queries and diagnostics are read-only and bypass
-        // approvals. `action` selects the LSP method; `diagnostics` uses the
-        // publishDiagnostics cache instead of a request.
-        if tool == "lsp" {
-            let action = args
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if action != "diagnostics" {
-                let result = async {
-                    let config = self.tool_config(&session);
-                    let raw = args
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .context("LSP query needs path")?;
-                    let path = tools::resolve_path_in(&session.cwd, raw, &config)?;
-                    self.lsp
-                        .lock()
-                        .await
-                        .query(&config, &session.cwd, &path, action, &args)
-                        .await
-                }
-                .await;
-                let (ok, output) = match result {
-                    Ok(value) => (
-                        true,
-                        tools::cap_output(
-                            serde_json::to_string_pretty(&value)?,
-                            self.config.load().tools.max_output_bytes,
-                        ),
-                    ),
-                    Err(err) => (false, format!("LSP query failed: {err:#}")),
-                };
-                self.record_tool_result(
-                    session_id,
-                    call,
-                    ok,
-                    false,
-                    &output,
-                    tool_call_elapsed_ms(started),
-                )?;
-                messages.push(ChatMessage::tool(call.id.clone(), output));
-                return Ok(());
-            }
-            let config = self.tool_config(&session);
-            let raw = args.get("path").and_then(Value::as_str).unwrap_or_default();
-            let output = match tools::resolve_path_in(&session.cwd, raw, &config) {
-                Ok(path) if LspSet::handles(&config, &path) => {
-                    let mut lsp = self.lsp.lock().await;
-                    match lsp.diagnostics(&config, &session.cwd, &path).await {
-                        Ok(diagnostics) if diagnostics.is_empty() => {
-                            format!("no diagnostics for {}", path.display())
-                        }
-                        Ok(diagnostics) => diagnostics
-                            .iter()
-                            .take(50)
-                            .map(|diagnostic| diagnostic.label(&path))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Err(err) => format!("lsp diagnostics failed: {err:#}"),
-                    }
-                }
-                Ok(path) => format!("no language server configured for {}", path.display()),
-                Err(err) => format!("{err:#}"),
-            };
-            self.record_tool_result(
-                session_id,
-                call,
-                true,
-                false,
-                &output,
-                tool_call_elapsed_ms(started),
-            )?;
-            messages.push(ChatMessage::tool(call.id.clone(), output));
-            return Ok(());
         }
 
         // Images are read-only, but a tool result cannot carry an image on every
@@ -1607,7 +1523,14 @@ impl Daemon {
                             outcome
                         }
                         None if tool == "write_stdin" => self.write_stdin(session_id, &args).await,
-                        None if is_mcp_meta(tool) => self.call_mcp_meta(tool, &args).await,
+                        // The approval card was the whole call; reaching here
+                        // means the user answered yes.
+                        None if tool == "request_permissions" => tools::ToolOutcome {
+                            ok: true,
+                            output: String::new(),
+                            duration_ms: 0,
+                        },
+                        None if is_mcp_meta(tool) => self.call_mcp_meta(&args).await,
                         None if mcp_known => self.call_mcp(tool, &args).await,
                         None if plugin_known => {
                             let session = self.require_session(session_id)?;
@@ -1653,6 +1576,25 @@ impl Daemon {
                 (outcome.ok, outcome.output, outcome.duration_ms)
             }
         };
+        if tool == "request_permissions" {
+            // The model sees a structured verdict; the card was the whole
+            // tool, so nothing else runs.
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            output = if ok {
+                json!({"approved": true, "denied": false, "reason": reason}).to_string()
+            } else {
+                json!({
+                    "approved": false,
+                    "denied": true,
+                    "reason": reason,
+                    "detail": output,
+                })
+                .to_string()
+            };
+        }
         // A sandboxed command that choked on the sandbox (not on its own
         // logic) may be retried once with explicit approval to run outside it.
         // `SandboxMode::Required` is enforced on purpose and never escalates.
@@ -1806,8 +1748,7 @@ fn report_only_denies(tool: &str, args: &Value) -> bool {
             .get("write_set")
             .and_then(Value::as_array)
             .is_none_or(|paths| paths.is_empty()),
-        "list_tasks" | "route_task" | "update_task" | "cancel_task" | "spawn_worker"
-        | "exec_command" => true,
+        "list_tasks" | "route_task" | "update_task" | "cancel_task" | "exec_command" => true,
         _ => false,
     }
 }
@@ -1844,30 +1785,30 @@ fn goal_tool_output(
     args: &Value,
 ) -> Result<(Value, bool)> {
     match tool {
-        "goals_get_goal" => Ok((goal_json(store.goal(session_id)?), false)),
-        "goals_create_goal" => {
+        "get" => Ok((goal_json(store.goal(session_id)?), false)),
+        "create" => {
             let objective = args
                 .get("objective")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    anyhow::anyhow!("goals_create_goal requires an `objective` string")
+                    anyhow::anyhow!("goals action=create requires an `objective` string")
                 })?;
             let goal = store.create_goal(session_id, objective)?;
             let completed = goal.status.is_complete();
             Ok((goal_json(Some(goal)), completed))
         }
-        "goals_update_goal" => {
+        "update" => {
             let objective = match args.get("objective") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(value.as_str().ok_or_else(|| {
-                    anyhow::anyhow!("goals_update_goal `objective` must be a string")
+                    anyhow::anyhow!("goals action=update `objective` must be a string")
                 })?),
             };
             let status = match args.get("status") {
                 None | Some(Value::Null) => None,
                 Some(value) => {
                     let text = value.as_str().ok_or_else(|| {
-                        anyhow::anyhow!("goals_update_goal `status` must be a string")
+                        anyhow::anyhow!("goals action=update `status` must be a string")
                     })?;
                     Some(text.parse::<eix_core::GoalStatus>().map_err(|_| {
                         anyhow::anyhow!(
@@ -1877,17 +1818,17 @@ fn goal_tool_output(
                 }
             };
             if objective.is_none() && status.is_none() {
-                bail!("goals_update_goal needs at least one of objective or status");
+                bail!("goals action=update needs at least one of objective or status");
             }
             match store.update_goal(session_id, objective, status)? {
                 Some(goal) => {
                     let completed = goal.status.is_complete();
                     Ok((goal_json(Some(goal)), completed))
                 }
-                None => bail!("session has no goal; use goals_create_goal to add one"),
+                None => bail!("session has no goal; use goals action=create to add one"),
             }
         }
-        other => bail!("unknown goals tool {other:?}"),
+        other => bail!("unknown goals action {other:?}; use get, create or update"),
     }
 }
 
@@ -1902,7 +1843,6 @@ mod tests {
             "route_task",
             "update_task",
             "cancel_task",
-            "spawn_worker",
             "exec_command",
         ] {
             assert!(report_only_denies(tool, &json!({})), "{tool}");
@@ -1939,8 +1879,7 @@ mod tests {
         store.create_session(&s2).unwrap();
 
         // No goal yet.
-        let (value, completed) =
-            goal_tool_output(&store, "s1", "goals_get_goal", &json!({})).unwrap();
+        let (value, completed) = goal_tool_output(&store, "s1", "get", &json!({})).unwrap();
         assert_eq!(value["goal"], Value::Null);
         assert!(!completed);
 
@@ -1948,7 +1887,7 @@ mod tests {
         let (value, completed) = goal_tool_output(
             &store,
             "s1",
-            "goals_create_goal",
+            "create",
             &json!({"objective": "  ship the goal tools  "}),
         )
         .unwrap();
@@ -1960,57 +1899,37 @@ mod tests {
         assert!(!completed);
 
         // Get reads it back identically.
-        let (got, _) = goal_tool_output(&store, "s1", "goals_get_goal", &json!({})).unwrap();
+        let (got, _) = goal_tool_output(&store, "s1", "get", &json!({})).unwrap();
         assert_eq!(got["objective"], value["objective"]);
         assert_eq!(got["status"], value["status"]);
         assert_eq!(got["created_at"], value["created_at"]);
 
         // A second create fails; create never silently overwrites.
-        let err = goal_tool_output(
-            &store,
-            "s1",
-            "goals_create_goal",
-            &json!({"objective": "overwrite"}),
-        )
-        .unwrap_err();
+        let err = goal_tool_output(&store, "s1", "create", &json!({"objective": "overwrite"}))
+            .unwrap_err();
         assert!(err.to_string().contains("already has a goal"), "{err:#}");
 
         // Update only the status; other fields keep their value.
-        let (updated, completed) = goal_tool_output(
-            &store,
-            "s1",
-            "goals_update_goal",
-            &json!({"status": "complete"}),
-        )
-        .unwrap();
+        let (updated, completed) =
+            goal_tool_output(&store, "s1", "update", &json!({"status": "complete"})).unwrap();
         assert_eq!(updated["status"], "complete");
         assert_eq!(updated["done"], true);
         assert_eq!(updated["objective"], "ship the goal tools");
         assert!(completed);
 
         // Update needs at least one field, and wants an existing goal.
-        let err = goal_tool_output(&store, "s1", "goals_update_goal", &json!({})).unwrap_err();
+        let err = goal_tool_output(&store, "s1", "update", &json!({})).unwrap_err();
         assert!(err.to_string().contains("at least one of"), "{err:#}");
-        let err = goal_tool_output(
-            &store,
-            "s2",
-            "goals_update_goal",
-            &json!({"status": "complete"}),
-        )
-        .unwrap_err();
+        let err =
+            goal_tool_output(&store, "s2", "update", &json!({"status": "complete"})).unwrap_err();
         assert!(err.to_string().contains("has no goal"), "{err:#}");
         // An unknown status is named in the error.
-        let err = goal_tool_output(
-            &store,
-            "s1",
-            "goals_update_goal",
-            &json!({"status": "bogus"}),
-        )
-        .unwrap_err();
+        let err =
+            goal_tool_output(&store, "s1", "update", &json!({"status": "bogus"})).unwrap_err();
         assert!(err.to_string().contains("unknown goal status"), "{err:#}");
 
         // Isolation: s2 has no goal, and s1 keeps its own.
-        let (other, _) = goal_tool_output(&store, "s2", "goals_get_goal", &json!({})).unwrap();
+        let (other, _) = goal_tool_output(&store, "s2", "get", &json!({})).unwrap();
         assert_eq!(other["goal"], Value::Null);
         assert_eq!(
             store.goal("s1").unwrap().unwrap().text,
@@ -2022,7 +1941,7 @@ mod tests {
         let (value, _) = goal_tool_output(
             &store,
             "s2",
-            "goals_create_goal",
+            "create",
             &json!({"objective": "for s2", "session_id": "s1"}),
         )
         .unwrap();

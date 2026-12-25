@@ -1084,7 +1084,7 @@ impl Daemon {
     }
 
     /// Read-only helpers for MCP resources and prompts.
-    pub(super) async fn call_mcp_meta(&self, tool: &str, args: &Value) -> tools::ToolOutcome {
+    pub(super) async fn call_mcp_meta(&self, args: &Value) -> tools::ToolOutcome {
         enum Call {
             Done(Result<String>),
             ReadResource(crate::mcp::McpTarget, String),
@@ -1098,8 +1098,12 @@ impl Daemon {
             let mut mcp = self.mcp.lock().await;
             mcp.ensure_loaded(&config).await;
             mcp.refresh(&config).await;
-            match tool {
-                crate::mcp::LIST_RESOURCES => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match action {
+                "list_resources" => {
                     if args
                         .get("templates")
                         .and_then(Value::as_bool)
@@ -1110,40 +1114,32 @@ impl Daemon {
                         Call::Done(mcp.list_resources(server))
                     }
                 }
-                crate::mcp::PROMPT => match args.get("action").and_then(Value::as_str) {
-                    Some("list") => Call::Done(mcp.list_prompts(server)),
-                    Some("get") => match (server, args.get("name").and_then(Value::as_str)) {
-                        (Some(server), Some(name)) => match mcp.server_client(server) {
-                            Ok(target) => Call::GetPrompt(
-                                target,
-                                name.to_string(),
-                                args.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                            ),
-                            Err(err) => Call::Done(Err(err)),
-                        },
-                        _ => Call::Done(Err(anyhow::anyhow!(
-                            "mcp_prompt action=get needs `server` and `name`"
-                        ))),
+                "list_prompts" => Call::Done(mcp.list_prompts(server)),
+                "get_prompt" => match (server, args.get("name").and_then(Value::as_str)) {
+                    (Some(server), Some(name)) => match mcp.server_client(server) {
+                        Ok(target) => Call::GetPrompt(
+                            target,
+                            name.to_string(),
+                            args.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                        ),
+                        Err(err) => Call::Done(Err(err)),
                     },
-                    Some(other) => Call::Done(Err(anyhow::anyhow!(
-                        "mcp_prompt action must be `list` or `get`, not {other:?}"
-                    ))),
-                    None => Call::Done(Err(anyhow::anyhow!(
-                        "mcp_prompt needs `action = list` or `get`"
+                    _ => Call::Done(Err(anyhow::anyhow!(
+                        "mcp action=get_prompt needs `server` and `name`"
                     ))),
                 },
-                crate::mcp::READ_RESOURCE => {
-                    match (server, args.get("uri").and_then(Value::as_str)) {
-                        (Some(server), Some(uri)) => match mcp.server_client(server) {
-                            Ok(target) => Call::ReadResource(target, uri.to_string()),
-                            Err(err) => Call::Done(Err(err)),
-                        },
-                        _ => Call::Done(Err(anyhow::anyhow!(
-                            "mcp_read_resource needs `server` and `uri`"
-                        ))),
-                    }
-                }
-                _ => Call::Done(Err(anyhow::anyhow!("unknown MCP helper {tool}"))),
+                "read_resource" => match (server, args.get("uri").and_then(Value::as_str)) {
+                    (Some(server), Some(uri)) => match mcp.server_client(server) {
+                        Ok(target) => Call::ReadResource(target, uri.to_string()),
+                        Err(err) => Call::Done(Err(err)),
+                    },
+                    _ => Call::Done(Err(anyhow::anyhow!(
+                        "mcp action=read_resource needs `server` and `uri`"
+                    ))),
+                },
+                other => Call::Done(Err(anyhow::anyhow!(
+                    "unknown mcp action {other:?}; use list_resources, read_resource, list_prompts or get_prompt"
+                ))),
             }
         };
         // The catalog lock is released before the request so one slow server
@@ -1444,7 +1440,7 @@ impl Daemon {
         }
     }
 
-    /// Handle `agent_message` / `stop_agent` from a tool call. The relationship
+    /// Handle `send_message` / `interrupt_agent` from a tool call. The relationship
     /// check is the authorization: an agent may talk to its parent, its children
     /// and its siblings, and may stop only its own children.
     pub(super) async fn agent_control(
@@ -1454,9 +1450,10 @@ impl Daemon {
         args: &Value,
     ) -> Result<String> {
         let target_id = args
-            .get("agent_id")
+            .get("target")
+            .or_else(|| args.get("agent_id"))
             .and_then(Value::as_str)
-            .context("agent_id is required")?;
+            .context("target is required")?;
         if target_id == session_id {
             bail!("an agent cannot message or stop itself");
         }
@@ -1471,15 +1468,15 @@ impl Daemon {
         let is_parent = Some(target.id.as_str()) == sender_parent;
         let is_sibling = sender_parent.is_some() && sender_parent == target_parent;
         match tool {
-            "stop_agent" if !is_child => {
+            "interrupt_agent" if !is_child => {
                 bail!("only the agent that spawned {target_id} can stop it");
             }
-            "agent_message" if !(is_child || is_parent || is_sibling) => {
+            "send_message" if !(is_child || is_parent || is_sibling) => {
                 bail!("{target_id} is not your parent, child or sibling agent");
             }
             _ => {}
         }
-        if tool == "stop_agent" {
+        if tool == "interrupt_agent" {
             let stopped = self
                 .stop_agent(eix_core::AgentStopParams {
                     agent_id: target_id.to_string(),

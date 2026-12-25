@@ -384,8 +384,8 @@ enum WorkerCard {
 }
 
 /// The worker blocks on a card. Its coordinator wake carries the exact card,
-/// and the coordinator model answers it with `answer_approval` /
-/// `answer_question` instead of deciding on the worker's behalf.
+/// and the coordinator model answers it with `answer action=approval` /
+/// `answer action=question` instead of deciding on the worker's behalf.
 async fn coordinator_relays_card_provider(
     listener: TcpListener,
     bodies: Arc<Mutex<Vec<String>>>,
@@ -403,27 +403,29 @@ async fn coordinator_relays_card_provider(
             bodies.lock().await.push(body.clone());
             let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let events = if body.contains("## Coordinator") {
-                if used_tool(&value, "answer_approval") || used_tool(&value, "answer_question") {
+                if used_tool(&value, "answer") {
                     final_text("relayed")
                 } else if let Some((kind, session, id)) = pending_card(&value) {
                     if kind == "input" {
                         tool_call_event(
                             json!({
+                                "action": "question",
                                 "session_id": session,
                                 "input_id": id,
                                 "answers": {"confirm": ["yes"]},
                             }),
-                            "answer_question",
+                            "answer",
                             "call_answer_question",
                         )
                     } else {
                         tool_call_event(
                             json!({
+                                "action": "approval",
                                 "session_id": session,
                                 "approval_id": id,
                                 "decision": "approve",
                             }),
-                            "answer_approval",
+                            "answer",
                             "call_answer_approval",
                         )
                     }
@@ -2066,18 +2068,22 @@ async fn mcp_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
             }
             let (name, arguments) = match tool_count {
                 0 => ("mcp__mock__echo", json!({"text": "hi"}).to_string()),
-                1 => ("mcp_list_resources", json!({"server": "mock"}).to_string()),
+                1 => (
+                    "mcp",
+                    json!({"action": "list_resources", "server": "mock"}).to_string(),
+                ),
                 2 => (
-                    "mcp_read_resource",
-                    json!({"server": "mock", "uri": "file:///note"}).to_string(),
+                    "mcp",
+                    json!({"action": "read_resource", "server": "mock", "uri": "file:///note"})
+                        .to_string(),
                 ),
                 3 => (
-                    "mcp_prompt",
-                    json!({"action": "list", "server": "mock"}).to_string(),
+                    "mcp",
+                    json!({"action": "list_prompts", "server": "mock"}).to_string(),
                 ),
                 _ => (
-                    "mcp_prompt",
-                    json!({"action": "get", "server": "mock", "name": "review",
+                    "mcp",
+                    json!({"action": "get_prompt", "server": "mock", "name": "review",
                            "arguments": {"path": "src"}})
                     .to_string(),
                 ),
@@ -2206,7 +2212,8 @@ async fn early_agent_provider(
                     "patchText": "*** Begin Patch\n*** Add File: early.txt\n+written\n*** End Patch\n"
                 })
                 .to_string();
-                let spawn = json!({"prompt": "investigate child", "name": "scout"}).to_string();
+                let spawn =
+                    json!({"message": "investigate child", "task_name": "scout"}).to_string();
                 let fetch = json!({"url": read_url}).to_string();
                 json!({
                     "model": "mock-agent-early",
@@ -2285,7 +2292,8 @@ async fn agent_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) 
             } else if used_tool(&value, "spawn_agent") {
                 final_text("parent done")
             } else if has_tool(&value, "spawn_agent") {
-                let arguments = json!({"prompt": "investigate child", "name": "scout"}).to_string();
+                let arguments =
+                    json!({"message": "investigate child", "task_name": "scout"}).to_string();
                 let chunk = json!({
                     "model": "mock-agent",
                     "choices": [{
@@ -2378,7 +2386,7 @@ fn spawn_calls(calls: &[(&str, &str, &str)]) -> String {
                 "type": "function",
                 "function": {
                     "name": "spawn_agent",
-                    "arguments": json!({"prompt": prompt, "name": name}).to_string(),
+                    "arguments": json!({"message": prompt, "task_name": name}).to_string(),
                 },
             })
         })
@@ -2788,7 +2796,7 @@ async fn hanging_agent_provider(listener: TcpListener) {
                 write_sse(
                     &mut socket,
                     &tool_call_event(
-                        json!({"prompt": "investigate child", "name": "scout"}),
+                        json!({"message": "investigate child", "task_name": "scout"}),
                         "spawn_agent",
                         "call_agent",
                     ),
@@ -4041,7 +4049,7 @@ async fn wait_for_task_state(
     anyhow::bail!("task {task_id} never reached {state}");
 }
 
-/// Coordinator requests answer with two `answer_approval` calls whose targets
+/// Coordinator requests answer with two `answer action=approval` calls whose targets
 /// are the coordinator itself and a worker in another project.
 async fn coordinator_card_guard_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
     loop {
@@ -4055,7 +4063,7 @@ async fn coordinator_card_guard_provider(listener: TcpListener, bodies: Arc<Mute
             };
             bodies.lock().await.push(body.clone());
             let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let events = if used_tool(&value, "answer_approval") {
+            let events = if used_tool(&value, "answer") {
                 final_text("checked")
             } else {
                 let text = last_user_text(&value);
@@ -4075,8 +4083,9 @@ async fn coordinator_card_guard_provider(listener: TcpListener, bodies: Arc<Mute
                                     "id": "call_own",
                                     "type": "function",
                                     "function": {
-                                        "name": "answer_approval",
+                                        "name": "answer",
                                         "arguments": json!({
+                                            "action": "approval",
                                             "session_id": own,
                                             "approval_id": "bogus",
                                             "decision": "approve",
@@ -4089,8 +4098,9 @@ async fn coordinator_card_guard_provider(listener: TcpListener, bodies: Arc<Mute
                                     "id": "call_other",
                                     "type": "function",
                                     "function": {
-                                        "name": "answer_approval",
+                                        "name": "answer",
                                         "arguments": json!({
+                                            "action": "approval",
                                             "session_id": other,
                                             "approval_id": "bogus",
                                             "decision": "approve",

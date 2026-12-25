@@ -240,9 +240,6 @@ impl ToolSpec {
 }
 
 const TOOL_SPECS: &[ToolSpec] = &[
-    // One deferred entry for every language-server capability: the action
-    // argument selects navigation or diagnostics.
-    ToolSpec::new("lsp").subagent().optional(),
     // Children may edit, but only one child writes at a time; the daemon takes
     // the workspace write lock around the call.
     ToolSpec::new("apply_patch").subagent().hard_mutating(),
@@ -257,13 +254,12 @@ const TOOL_SPECS: &[ToolSpec] = &[
         .shared(),
     ToolSpec::new("use_skill").subagent().planning(),
     ToolSpec::new("update_plan").subagent().chat().shared(),
-    ToolSpec::new("get_context_remaining")
+    ToolSpec::new("context")
         .subagent()
         .optional()
         .chat()
         .shared(),
     ToolSpec::new("memory").subagent().optional().shared(),
-    ToolSpec::new("ready"),
     ToolSpec::new("web_fetch")
         .subagent()
         .parallel()
@@ -279,13 +275,13 @@ const TOOL_SPECS: &[ToolSpec] = &[
         .planning()
         .shared(),
     ToolSpec::new("spawn_agent").optional(),
-    ToolSpec::new("agent_message").subagent().optional(),
-    ToolSpec::new("stop_agent").optional(),
+    ToolSpec::new("send_message").subagent().optional(),
+    ToolSpec::new("wait_agent").optional(),
+    ToolSpec::new("interrupt_agent").optional(),
     // Session-control tools a parent uses around delegation. Deferred with
     // `spawn_agent`: a session that never delegates should not pay for them.
     ToolSpec::new("list_agents").optional(),
     ToolSpec::new("followup_task").optional(),
-    ToolSpec::new("new_context").optional(),
     // Only a project coordinator routes work; the schema is filtered out of
     // every other session's list.
     ToolSpec::new("spawn_task").coordinator_only(),
@@ -294,33 +290,24 @@ const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec::new("list_tasks").coordinator_only(),
     ToolSpec::new("task_report").coordinator_only().parallel(),
     ToolSpec::new("update_task").coordinator_only(),
-    ToolSpec::new("spawn_worker").coordinator_only(),
-    ToolSpec::new("report").coordinator_only(),
-    ToolSpec::new("answer_approval").coordinator_only(),
-    ToolSpec::new("answer_question").coordinator_only(),
+    ToolSpec::new("answer").coordinator_only(),
     ToolSpec::new("request_user_input").chat().shared(),
     ToolSpec::new("tool_search").subagent(),
+    ToolSpec::new("request_permissions").optional().shared(),
     // MCP meta tools reach outside the workspace, so they are parent-only. They
     // are deferred like the other optional capabilities and only enter the
     // catalog when a server is configured: an MCP session rarely reads a
     // resource, so paying for these schemas on every request is wasteful.
-    ToolSpec::new("mcp_list_resources").optional(),
-    ToolSpec::new("mcp_read_resource").optional(),
-    ToolSpec::new("mcp_prompt").optional(),
+    ToolSpec::new("mcp").optional(),
     // Session goals persist across turns and are injected into the prompt.
     // They change daemon state, not files, so they bypass approval like
     // `update_plan` and `memory`. Parent-only: a sub-agent works on one task,
     // not on the session's goal.
-    ToolSpec::new("goals_get_goal").shared(),
-    ToolSpec::new("goals_create_goal").shared(),
-    ToolSpec::new("goals_update_goal").shared(),
-    // Time and waiting are read-only daemon state: visible in chat too, so a
-    // chat session can answer "what time is it" without shell access. `sleep`
-    // and `wait_for_environment` are not parallel-safe: they occupy the turn
-    // and observe the turn's cancellation.
-    ToolSpec::new("curr_time").chat().shared(),
+    ToolSpec::new("goals").shared(),
+    // `sleep` is read-only daemon state: visible in chat too, so a chat
+    // session can wait without shell access. Not parallel-safe: it occupies
+    // the turn and observes the turn's cancellation.
     ToolSpec::new("sleep").chat().shared(),
-    ToolSpec::new("wait_for_environment").chat().shared(),
 ];
 
 fn spec(tool: &str) -> Option<&'static ToolSpec> {
@@ -396,48 +383,23 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
             vec![
                 ToolDefinition::function(
                     "spawn_task",
-                    "Create a task in this project and dispatch it to a worker session. Write an \
-                     end-to-end task: the worker inspects, implements, verifies and reports in one \
-                     turn. Do not split discovery and implementation into separate tasks, and do \
-                     not create a second task just to verify work whose commands already ran. A \
-                     read-only probe is the exception: empty write set, one precise question, and \
-                     a one-line answer; use it when the answer gates what you dispatch, not to \
-                     rehearse the work. \
-                     Returns `{task_id, state}`; the task id is what `route_task` and `cancel_task` \
-                     take. Creating a task with the same title and write set, or the same group and \
-                     write set, as unfinished work returns that task instead of adding a duplicate. \
-                     Say which paths it writes so routing can run it beside unrelated work; tasks \
-                     sharing `conflict_group` never run at the same time.",
+                    "Create a task and dispatch it to a worker (one turn inspects, implements, \
+                     verifies, reports). A read-only probe is the exception: empty write set, one \
+                     precise question, one-line answer; use it when the answer gates what you \
+                     dispatch, not to rehearse the work. Returns {task_id, state}; duplicate \
+                     title+write_set reuses the unfinished task.",
                     json!({
                         "type": "object",
                         "properties": {
-                            "title": {"type": "string", "description": "One line: what the task does."},
-                            "body": {"type": "string", "description": "Complete instruction: goal, relevant context, constraints, acceptance criteria, and verification. Everything the worker needs to finish in one turn."},
-                            "write_set": {
-                                "type": "array",
-                                "description": "Repository-relative paths this task expects to write.",
-                                "items": {"type": "string"}
-                            },
-                            "read_set": {
-                                "type": "array",
-                                "description": "Repository-relative paths it needs to read.",
-                                "items": {"type": "string"}
-                            },
-                            "commands": {
-                                "type": "array",
-                                "description": "Commands it will run. Only read-only commands with no write set make the task a pure read.",
-                                "items": {"type": "string"}
-                            },
-                            "conflict_group": {
-                                "type": "string",
-                                "description": "Name of the functional change; tasks in one group are serialized."
-                            },
-                            "depends_on": {
-                                "type": "array",
-                                "description": "Task ids that must reach done before this one runs.",
-                                "items": {"type": "string"}
-                            },
-                            "priority": {"type": "integer", "description": "Higher runs first (default 0)."}
+                            "title": {"type": "string", "description": "One-line summary."},
+                            "body": {"type": "string", "description": "Goal, context, constraints, acceptance, verification."},
+                            "write_set": {"type": "array", "description": "Repo-relative write paths.", "items": {"type": "string"}},
+                            "read_set": {"type": "array", "description": "Repo-relative read paths.", "items": {"type": "string"}},
+                            "commands": {"type": "array", "description": "Verification commands; pure read when no write_set.", "items": {"type": "string"}},
+                            "conflict_group": {"type": "string", "description": "Serialization group."},
+                            "depends_on": {"type": "array", "description": "Prerequisite task ids.", "items": {"type": "string"}},
+                            "priority": {"type": "integer", "description": "Higher first (default 0)."},
+                            "worker": {"type": "boolean", "description": "Create a worker if none exists."}
                         },
                         "required": ["title", "body"]
                     }),
@@ -479,126 +441,60 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                 ),
                 ToolDefinition::function(
                     "task_report",
-                    "Read one task's complete worker report by id. The wake and the board show a \
-                     bounded excerpt; use this only when the user asks for a detail the excerpt \
-                     cut off. It returns the stored report unchanged, plus the task state and \
-                     declared verification commands. Do not use it to re-check finished work.",
+                    "`action=read` returns one task's complete worker report by id (the wake and \
+                     board show a bounded excerpt; use it only when the user asks for cut-off \
+                     detail; do not use it to re-check finished work). `action=status` records a \
+                     project status note shown on the board and in this transcript.",
                     json!({
                         "type": "object",
                         "properties": {
-                            "task_id": {"type": "string", "description": "Task id from `spawn_task` or the task board."}
+                            "action": {"type": "string", "enum": ["read", "status"], "description": "read a task report or record a status note."},
+                            "task_id": {"type": "string", "description": "read: task id from `spawn_task` or the task board."},
+                            "text": {"type": "string", "description": "status: markdown status note."}
                         },
-                        "required": ["task_id"]
+                        "required": ["action"]
                     }),
                 ),
                 ToolDefinition::function(
                     "update_task",
-                    "Change a queued task before it runs: title, body, write set, read set, commands, \
-                     conflict group, or priority. Running and finished tasks cannot be edited; \
-                     cancel and spawn a replacement instead. Returns the updated task.",
+                    "Edit a queued task; running/finished tasks cannot be edited (cancel and \
+                     spawn a replacement).",
                     json!({
                         "type": "object",
                         "properties": {
-                            "task_id": {"type": "string", "description": "Task id from `spawn_task` or the task board."},
+                            "task_id": {"type": "string", "description": "Task id."},
                             "title": {"type": "string"},
                             "body": {"type": "string"},
-                            "write_set": {
-                                "type": "array",
-                                "description": "Replacement repository-relative paths this task writes.",
-                                "items": {"type": "string"}
-                            },
-                            "read_set": {
-                                "type": "array",
-                                "description": "Replacement repository-relative paths it reads.",
-                                "items": {"type": "string"}
-                            },
-                            "commands": {
-                                "type": "array",
-                                "description": "Replacement commands; re-derives whether the task is a pure read.",
-                                "items": {"type": "string"}
-                            },
-                            "conflict_group": {"type": "string", "description": "Functional change name; empty clears it."},
-                            "depends_on": {
-                                "type": "array",
-                                "description": "Replacement task ids that must reach done first.",
-                                "items": {"type": "string"}
-                            },
+                            "write_set": {"type": "array", "description": "Replacement write paths.", "items": {"type": "string"}},
+                            "read_set": {"type": "array", "description": "Replacement read paths.", "items": {"type": "string"}},
+                            "commands": {"type": "array", "description": "Replacement commands.", "items": {"type": "string"}},
+                            "conflict_group": {"type": "string", "description": "Empty clears it."},
+                            "depends_on": {"type": "array", "description": "Replacement prerequisites.", "items": {"type": "string"}},
                             "priority": {"type": "integer"}
                         },
                         "required": ["task_id"]
                     }),
                 ),
                 ToolDefinition::function(
-                    "spawn_worker",
-                    "Create an idle worker session in this project so queued tasks can run. Use it \
-                     when the board says no worker can take the work. Returns the session id.",
+                    "answer",
+                    "Answer a worker's pending approval card (`action=approval`) or question \
+                     (`action=question`). Pass the owning session id and the card id from the \
+                     board or a card notice. Do not decide on the worker's behalf: send the \
+                     user's answer unchanged. Returns `{accepted}`; false means the card was \
+                     already answered elsewhere or is stale.",
                     json!({
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "description": "Optional worker name."}
-                        }
-                    }),
-                ),
-                ToolDefinition::function(
-                    "report",
-                    "Record a status note for this project. The note is shown on the task board and \
-                     in this session's transcript. Use it to explain what is running, blocked or \
-                     finished.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "text": {"type": "string", "description": "Markdown status note."}
-                        },
-                        "required": ["text"]
-                    }),
-                ),
-                ToolDefinition::function(
-                    "answer_approval",
-                    "Answer a worker's pending approval card. Pass the owning session id and \
-                     approval id from the board or a card notice. Do not decide on the worker's \
-                     behalf: send the user's answer unchanged. Returns `{accepted}`; false means \
-                     the card was already answered elsewhere or is stale.",
-                    json!({
-                        "type": "object",
-                        "properties": {
+                            "action": {"type": "string", "enum": ["approval", "question"], "description": "Which card to answer."},
                             "session_id": {"type": "string", "description": "Worker session that owns the card."},
-                            "approval_id": {"type": "string", "description": "Approval id from the card."},
-                            "decision": {
-                                "type": "string",
-                                "enum": ["approve", "deny", "always"],
-                                "description": "The user's answer, unchanged."
-                            },
-                            "reason": {"type": "string", "description": "Optional reason for a denial."},
-                            "hunks": {
-                                "type": "array",
-                                "description": "For a staged patch: hunk indexes to approve. Omit to apply the whole patch.",
-                                "items": {"type": "integer"}
-                            }
+                            "approval_id": {"type": "string", "description": "approval: approval id from the card."},
+                            "decision": {"type": "string", "enum": ["approve", "deny", "always"], "description": "approval: the user's answer, unchanged."},
+                            "reason": {"type": "string", "description": "approval: optional reason for a denial."},
+                            "hunks": {"type": "array", "description": "approval: for a staged patch, hunk indexes to approve.", "items": {"type": "integer"}},
+                            "input_id": {"type": "string", "description": "question: input id from the card."},
+                            "answers": {"type": "object", "description": "question: question id mapped to the selected answer values.", "additionalProperties": {"type": "array", "items": {"type": "string"}}}
                         },
-                        "required": ["session_id", "approval_id", "decision"]
-                    }),
-                ),
-                ToolDefinition::function(
-                    "answer_question",
-                    "Answer a worker's pending question. Pass the owning session id and input id \
-                     from the board or a card notice. Do not paraphrase or decide: send the user's \
-                     answers unchanged. Returns `{accepted}`; false means the question was already \
-                     answered elsewhere or is stale.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "session_id": {"type": "string", "description": "Worker session that asked."},
-                            "input_id": {"type": "string", "description": "Input id from the card."},
-                            "answers": {
-                                "type": "object",
-                                "description": "Question id mapped to the selected answer values, exactly as the user gave them.",
-                                "additionalProperties": {
-                                    "type": "array",
-                                    "items": {"type": "string"}
-                                }
-                            }
-                        },
-                        "required": ["session_id", "input_id", "answers"]
+                        "required": ["action", "session_id"]
                     }),
                 ),
             ]
@@ -751,8 +647,10 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ToolDefinition::function(
             "exec_command",
             "Run a shell command for search, reads, builds, tests and analysis; prefer `rg`/`rg --files` \
-             (much faster than grep) or `grep`/`find`/`ls` to locate files and match text, and read \
-             ranges with `sed -n 'a,bp'`, `nl` or `head`/`tail` instead of `cat` on large files. \
+             (much faster than grep) or `grep`/`find`/`ls` to locate files and match text, \
+             `rg --files -g '<pattern>'` for globs, and read ranges with `sed -n 'a,bp'`, `nl` or \
+             `head`/`tail` instead of `cat` on large files; never use Python to dump large files. \
+             Read with `cat`/`rg`/`sed`/`ls`/`git show`/`nl`/`wc` in one parallel batch. \
              Use apply_patch for edits. Independent read-only commands in one response run in \
              parallel. Returns output or a session id for a still-running command: never rerun a \
              command that returned a session id, continue with write_stdin instead. Large output \
@@ -841,20 +739,18 @@ fn build_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
-            "get_context_remaining",
-            "Report the tokens left in the context budget. Low headroom means compaction will \
-             summarize older turns, not that the task should stop or shrink.",
+            "context",
+            "Manage the context window: `action=remaining` reports the tokens left in the context \
+             budget (low headroom means compaction will summarize older turns, not that the task \
+             should stop or shrink); `action=new` starts a fresh window at your next turn — \
+             earlier messages stay in the transcript but are no longer sent. Finish this turn \
+             normally after `new`; no summary is needed.",
             json!({
                 "type": "object",
-                "properties": {}
-            }),
-        ),
-        ToolDefinition::function(
-            "ready",
-            "Queue this worktree for integration after commits and tests pass.",
-            json!({
-                "type": "object",
-                "properties": {}
+                "properties": {
+                    "action": {"type": "string", "enum": ["new", "remaining"], "description": "Which context operation to run."}
+                },
+                "required": ["action"]
             }),
         ),
         ToolDefinition::function(
@@ -894,63 +790,56 @@ fn build_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
-            "lsp",
-            "Query a language server for one file; `action` picks definition, references, \
-             hover, document_symbols or diagnostics. Navigation needs `line` and \
-             `column`; the last two need only `path`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["definition", "references", "hover", "document_symbols", "diagnostics"],
-                        "description": "Query to run."
-                    },
-                    "path": {"type": "string", "description": "File path."},
-                    "line": {"type": "integer", "minimum": 1, "description": "One-based line."},
-                    "column": {"type": "integer", "minimum": 1, "description": "One-based UTF-16 column."},
-                    "include_declaration": {"type": "boolean", "description": "references: include the declaration (default true)."}
-                },
-                "required": ["action", "path"]
-            }),
-        ),
-        ToolDefinition::function(
             "spawn_agent",
             "Delegate a focused, independent task to a sub-agent so it runs in parallel; returns \
-             its answer. Give the complete task because the child sees only this prompt. Children \
-             share your workspace and permission mode; approvals appear on your UI.",
+             its id and answer. Give the complete task because the child sees only this prompt. \
+             Children share your workspace and permission mode; approvals appear on your UI.",
             json!({
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Focused task."},
-                    "name": {"type": "string", "description": "Short label."},
-                    "agent": {"type": "string", "description": "Sub-agent name from /agents."}
+                    "message": {"type": "string", "description": "Initial task for the new agent."},
+                    "task_name": {"type": "string", "description": "Task name for the new agent (lowercase letters, digits, underscores)."},
+                    "agent_type": {"type": "string", "description": "Sub-agent type from /agents."}
                 },
-                "required": ["prompt"]
+                "required": ["message"]
             }),
         ),
         ToolDefinition::function(
-            "agent_message",
-            "Message a sub-agent you work with; it arrives as a tagged user message.",
+            "send_message",
+            "Send a message to an existing sub-agent; it arrives as a tagged user message and \
+             queues behind a running turn (or wakes an idle one).",
             json!({
                 "type": "object",
                 "properties": {
-                    "agent_id": {"type": "string"},
-                    "message": {"type": "string"}
+                    "target": {"type": "string", "description": "Agent id to message (from spawn_agent)."},
+                    "message": {"type": "string", "description": "Message text to queue on the target agent."}
                 },
-                "required": ["agent_id", "message"]
+                "required": ["target", "message"]
             }),
         ),
         ToolDefinition::function(
-            "stop_agent",
-            "Stop a sub-agent you spawned: cancel its turn and drop queued work.",
+            "interrupt_agent",
+            "Stop a sub-agent's current turn and drop queued work; the agent remains available for messages and follow-up tasks.",
             json!({
                 "type": "object",
                 "properties": {
-                    "agent_id": {"type": "string"},
-                    "reason": {"type": "string"}
+                    "target": {"type": "string", "description": "Agent id to interrupt (from spawn_agent)."},
+                    "reason": {"type": "string", "description": "Optional reason shown to the worker."}
                 },
-                "required": ["agent_id"]
+                "required": ["target"]
+            }),
+        ),
+        ToolDefinition::function(
+            "wait_agent",
+            "Wait for listed sub-agents to reach a final status (idle/error/stopped) or the timeout to \
+             expire; returns the agents that settled.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "targets": {"type": "array", "items": {"type": "string"}, "description": "Agent ids to wait on."},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000, "description": "Timeout in milliseconds (default 30000)."}
+                },
+                "required": ["targets"]
             }),
         ),
         ToolDefinition::function(
@@ -959,7 +848,9 @@ fn build_definitions() -> Vec<ToolDefinition> {
              and agent type. Use it to recover an id after a parallel `spawn_agent` batch.",
             json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "path_prefix": {"type": "string", "description": "Optional name prefix filter."}
+                },
                 "additionalProperties": false
             }),
         ),
@@ -971,51 +862,39 @@ fn build_definitions() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "agent_id": {"type": "string", "description": "Id from spawn_agent or list_agents."},
-                    "prompt": {"type": "string", "description": "Complete task for this turn."}
+                    "target": {"type": "string", "description": "Agent id (from spawn_agent or list_agents)."},
+                    "message": {"type": "string", "description": "Complete task for this turn."}
                 },
-                "required": ["agent_id", "prompt"]
-            }),
-        ),
-        ToolDefinition::function(
-            "new_context",
-            "Start a fresh context window at your next turn: earlier messages stay in the \
-             transcript but are no longer sent to the model. Call it when the conversation is \
-             long and the next step needs only a self-contained summary; finish this turn \
-             normally.",
-            json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
+                "required": ["target", "message"]
             }),
         ),
         ToolDefinition::function(
             "request_user_input",
-            "Ask one to three short questions and wait for the answers.",
+            "Ask 1-3 questions and wait for answers.",
             json!({
                 "type": "object",
                 "properties": {
                     "questions": {
                         "type": "array",
-                        "description": "Questions to ask; prefer 1, max 3.",
+                        "description": "1-3 questions.",
                         "minItems": 1,
                         "maxItems": 3,
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "Stable snake_case id."},
-                                "header": {"type": "string", "description": "Short label (<=12 chars)."},
+                                "id": {"type": "string", "description": "snake_case id."},
+                                "header": {"type": "string", "description": "Label (<=12 chars)."},
                                 "question": {"type": "string", "description": "One sentence."},
                                 "options": {
                                     "type": "array",
                                     "minItems": 2,
                                     "maxItems": 3,
-                                    "description": "2-3 exclusive choices; recommended first, labelled \"(Recommended)\"; the client adds a free-form \"Other\".",
+                                    "description": "2-3 choices, recommended first marked (Recommended); client adds Other.",
                                     "items": {
                                         "type": "object",
                                         "properties": {
                                             "label": {"type": "string", "description": "1-5 words."},
-                                            "description": {"type": "string", "description": "One sentence on the impact."}
+                                            "description": {"type": "string", "description": "Impact."}
                                         },
                                         "required": ["label", "description"]
                                     }
@@ -1030,7 +909,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "tool_search",
-            "Search tools that are not loaded yet (MCP, plugin and optional built-ins: web, images, LSP, sub-agents, agent follow-ups, memory, context) and expose the best matches for the next model call. For MCP discovery always use this instead of listing resources.",
+            "Search tools that are not loaded yet (MCP, plugin and optional built-ins: web, images, sub-agents, agent follow-ups, memory, context) and expose the best matches for the next model call. For MCP discovery always use this instead of listing resources.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1041,83 +920,54 @@ fn build_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
-            "mcp_list_resources",
-            "List MCP resources; set `templates` for RFC 6570 resource templates. \
-             Expand a template URI and read it with `mcp_read_resource`.",
+            "mcp",
+            "Access MCP servers: `action=list_resources` lists resources (set `templates` for \
+             RFC 6570 resource templates), `action=read_resource` reads one resource by URI, \
+             `action=list_prompts` lists prompt templates, `action=get_prompt` expands one with \
+             `arguments`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "Server; omit for all."},
-                    "templates": {"type": "boolean", "description": "List resource templates instead."}
-                }
-            }),
-        ),
-        ToolDefinition::function(
-            "mcp_read_resource",
-            "Read one MCP resource by URI.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "server": {"type": "string", "description": "MCP server."},
-                    "uri": {"type": "string", "description": "Resource URI."}
-                },
-                "required": ["server", "uri"]
-            }),
-        ),
-        ToolDefinition::function(
-            "mcp_prompt",
-            "List MCP prompt templates or expand one with `arguments`.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["list", "get"], "description": "List or expand."},
-                    "server": {"type": "string", "description": "MCP server; required for get."},
-                    "name": {"type": "string", "description": "Prompt name; get only."},
-                    "arguments": {"type": "object", "description": "Prompt arguments."}
+                    "action": {"type": "string", "enum": ["list_resources", "read_resource", "list_prompts", "get_prompt"], "description": "Which MCP operation to run."},
+                    "server": {"type": "string", "description": "MCP server; required for read_resource and get_prompt."},
+                    "templates": {"type": "boolean", "description": "list_resources: list resource templates instead."},
+                    "uri": {"type": "string", "description": "read_resource: resource URI."},
+                    "name": {"type": "string", "description": "get_prompt: prompt name."},
+                    "arguments": {"type": "object", "description": "get_prompt: prompt arguments."}
                 },
                 "required": ["action"]
             }),
         ),
         ToolDefinition::function(
-            "goals_get_goal",
-            "Read the session's persistent goal; a goal survives turns and is injected into the \
-             prompt. Returns `no goal set` when none exists.",
-            json!({
-                "type": "object",
-                "properties": {}
-            }),
-        ),
-        ToolDefinition::function(
-            "goals_create_goal",
-            "Create the session's goal with an objective. Fails when a \
-             goal exists; use goals_update_goal to change it.",
+            "request_permissions",
+            "Ask the user to approve extra access outside the sandbox for the next \
+             `exec_command` (network, extra writable or read paths). Returns {approved, denied, \
+             reason}: when approved, retry the command with \
+             `sandbox_permissions=require_escalated` and this `reason` as `justification`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "objective": {"type": "string", "description": "What to accomplish; max 4000 chars."}
+                    "reason": {"type": "string", "description": "One-sentence justification shown on the approval card."},
+                    "network": {"type": "boolean", "description": "Requests network access."},
+                    "write_paths": {"type": "array", "items": {"type": "string"}, "description": "Extra writable paths."},
+                    "read_paths": {"type": "array", "items": {"type": "string"}, "description": "Extra read-only paths."}
                 },
-                "required": ["objective"]
+                "required": ["reason"]
             }),
         ),
         ToolDefinition::function(
-            "goals_update_goal",
-            "Change objective or status; omitted fields keep their value. At least \
-             one field is required.",
+            "goals",
+            "Manage the session's persistent goal (injected into the prompt; survives turns): \
+             `action=get` reads it, `action=create` sets an objective (fails if one exists), \
+             `action=update` changes objective or status (`active`, `paused`, `complete`).",
             json!({
                 "type": "object",
                 "properties": {
-                    "objective": {"type": "string", "description": "New objective; max 4000 chars."},
-                    "status": {"type": "string", "enum": ["active", "paused", "complete"], "description": "New goal status."}
-                }
-            }),
-        ),
-        ToolDefinition::function(
-            "curr_time",
-            "Return the current local and UTC time as RFC 3339 strings, the timezone offset \
-             and the Unix epoch seconds.",
-            json!({
-                "type": "object",
-                "properties": {}
+                    "action": {"type": "string", "enum": ["get", "create", "update"], "description": "Which goal operation to run."},
+                    "objective": {"type": "string", "description": "create/update: what to accomplish; max 4000 chars."},
+                    "status": {"type": "string", "enum": ["active", "paused", "complete"], "description": "update: new goal status."}
+                },
+                "required": ["action"]
             }),
         ),
         ToolDefinition::function(
@@ -1130,17 +980,6 @@ fn build_definitions() -> Vec<ToolDefinition> {
                     "duration_ms": {"type": "integer", "minimum": 1, "maximum": 43200000, "description": "Milliseconds to wait."}
                 },
                 "required": ["duration_ms"]
-            }),
-        ),
-        ToolDefinition::function(
-            "wait_for_environment",
-            "Wait until an execution environment is ready. `local` is always ready.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "environment_id": {"type": "string", "description": "Environment id, e.g. `local`."}
-                },
-                "required": ["environment_id"]
             }),
         ),
     ]
@@ -1209,6 +1048,7 @@ const TOOL_NAME_ALIASES: &[(&str, &str)] = &[
     ("stdin", "write_stdin"),
     ("send_stdin", "write_stdin"),
     ("search_tools", "tool_search"),
+    ("agent_message", "send_message"),
     ("skill", "use_skill"),
     ("ask_user", "request_user_input"),
     ("question", "request_user_input"),
@@ -1381,19 +1221,18 @@ fn normalize_tool_arguments(tool: &str, object: &mut serde_json::Map<String, Val
         "sleep" => {
             take_alias(object, "duration_ms", &["durationMs", "duration", "ms"]);
         }
-        "wait_for_environment" => {
-            take_alias(
-                object,
-                "environment_id",
-                &["environmentId", "environment", "id"],
-            );
-        }
         "spawn_agent" => {
             take_alias(
                 object,
-                "prompt",
-                &["task", "message", "instructions", "instruction"],
+                "message",
+                &["prompt", "task", "instructions", "instruction"],
             );
+            take_alias(object, "task_name", &["name", "taskName"]);
+            take_alias(object, "agent_type", &["agent", "agentType"]);
+        }
+        "send_message" | "interrupt_agent" | "followup_task" => {
+            take_alias(object, "target", &["agent_id", "agentId", "id"]);
+            take_alias(object, "message", &["prompt", "text", "input"]);
         }
         "tool_search" => {
             take_alias(object, "query", &["q", "search", "query_text"]);
@@ -1501,11 +1340,6 @@ pub fn hard_mutating(tool: &str) -> bool {
 /// One-line description shown in the approval card / notification.
 pub fn summarize(tool: &str, args: &Value) -> String {
     match tool {
-        "lsp" => format!(
-            "lsp {} {}",
-            string_arg(args, "action"),
-            string_arg(args, "path")
-        ),
         "view_image" => format!("view_image {}", string_arg(args, "path")),
         "apply_patch" => {
             let text = patch_text(args).unwrap_or_default();
@@ -1543,20 +1377,23 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             format!("write_stdin {}", truncate(&id, 12))
         }
         "spawn_agent" => {
-            let name = optional_string(args, "name").unwrap_or("agent");
+            let name = optional_string(args, "task_name")
+                .or_else(|| optional_string(args, "name"))
+                .unwrap_or("agent");
             format!("spawn_agent {name}")
         }
-        "agent_message" | "stop_agent" => {
-            let id = optional_string(args, "agent_id").unwrap_or_default();
+        "send_message" | "interrupt_agent" | "followup_task" => {
+            let id = optional_string(args, "target")
+                .or_else(|| optional_string(args, "agent_id"))
+                .unwrap_or_default();
             format!("{tool} {}", truncate(id, 12))
         }
-        "followup_task" => {
-            let id = optional_string(args, "agent_id").unwrap_or_default();
-            format!("followup_task {}", truncate(id, 12))
-        }
+        "wait_agent" => "wait_agent".to_string(),
         "list_agents" => "list_agents".to_string(),
-        "new_context" => "new_context".to_string(),
-        "ready" => "ready for integration".to_string(),
+        "context" => match optional_string(args, "action") {
+            Some(action) => format!("context {action}"),
+            None => "context".to_string(),
+        },
         "spawn_task" => {
             let title = optional_string(args, "title").unwrap_or("task");
             format!("spawn_task {title}")
@@ -1571,30 +1408,41 @@ pub fn summarize(tool: &str, args: &Value) -> String {
         }
         "list_tasks" => "list_tasks".to_string(),
         "task_report" => {
-            let id = optional_string(args, "task_id").unwrap_or_default();
-            format!("task_report {}", truncate(id, 12))
+            let action = optional_string(args, "action").unwrap_or("read");
+            if action == "status" {
+                format!(
+                    "task_report status: {}",
+                    truncate(optional_string(args, "text").unwrap_or_default(), 80)
+                )
+            } else {
+                let id = optional_string(args, "task_id").unwrap_or_default();
+                format!("task_report {}", truncate(&id, 12))
+            }
         }
         "update_task" => {
             let id = optional_string(args, "task_id").unwrap_or_default();
             format!("update_task {}", truncate(id, 12))
         }
-        "spawn_worker" => {
-            let name = optional_string(args, "name").unwrap_or("worker");
-            format!("spawn_worker {name}")
+        "answer" => {
+            let action = optional_string(args, "action").unwrap_or("approval");
+            let id = optional_string(args, "approval_id")
+                .or_else(|| optional_string(args, "input_id"))
+                .unwrap_or_default();
+            format!("answer {action} {}", truncate(id, 12))
         }
-        "report" => {
-            let text = optional_string(args, "text").unwrap_or_default();
-            format!("report: {}", truncate(text, 80))
+        "mcp" => {
+            let action = optional_string(args, "action").unwrap_or_default();
+            let server = optional_string(args, "server").unwrap_or_default();
+            if server.is_empty() {
+                format!("mcp {action}")
+            } else {
+                format!("mcp {action} {server}")
+            }
         }
-        "answer_approval" => {
-            let decision = optional_string(args, "decision").unwrap_or("approve");
-            let id = optional_string(args, "approval_id").unwrap_or_default();
-            format!("answer_approval {decision} {}", truncate(id, 12))
-        }
-        "answer_question" => {
-            let id = optional_string(args, "input_id").unwrap_or_default();
-            format!("answer_question {}", truncate(id, 12))
-        }
+        "request_permissions" => format!(
+            "request_permissions: {}",
+            truncate(&string_arg(args, "reason"), 100)
+        ),
         "update_plan" => {
             let steps = args
                 .get("plan")
@@ -1629,33 +1477,24 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             let query = string_arg(args, "query");
             format!("tool_search: {}", truncate(&query, 100))
         }
-        "goals_get_goal" => "goals_get_goal".to_string(),
-        "goals_create_goal" => format!(
-            "goals_create_goal: {}",
-            truncate(&string_arg(args, "objective"), 100)
-        ),
-        "goals_update_goal" => match optional_string(args, "status") {
-            Some(status) if !status.is_empty() => {
-                format!("goals_update_goal status={}", truncate(status, 40))
+        "goals" => {
+            let action = optional_string(args, "action").unwrap_or("get");
+            match (action, optional_string(args, "status")) {
+                ("update", Some(status)) if !status.is_empty() => {
+                    format!("goals status={}", truncate(&status, 40))
+                }
+                ("create", _) | ("update", _) => format!(
+                    "goals {action}: {}",
+                    truncate(optional_string(args, "objective").unwrap_or_default(), 100)
+                ),
+                _ => "goals get".to_string(),
             }
-            _ => format!(
-                "goals_update_goal: {}",
-                truncate(optional_string(args, "objective").unwrap_or_default(), 100)
-            ),
-        },
-        "curr_time" => "curr_time".to_string(),
+        }
         "sleep" => format!(
             "sleep {}ms",
             args.get("duration_ms")
                 .and_then(Value::as_i64)
                 .unwrap_or_default()
-        ),
-        "wait_for_environment" => format!(
-            "wait_for_environment {}",
-            truncate(
-                optional_string(args, "environment_id").unwrap_or_default(),
-                40
-            )
         ),
         other if other.starts_with(eix_core::PLUGIN_TOOL_PREFIX) => {
             // Plugin arguments are opaque to the host, so show a bounded JSON
@@ -2112,19 +1951,20 @@ pub async fn execute_in(
         "use_skill" => use_skill(args, cwd, config),
         "web_fetch" => webfetch(args).await,
         "web_search" => websearch(args).await,
-        "update_plan" | "request_user_input" | "tool_search" | "goals_get_goal"
-        | "goals_create_goal" | "goals_update_goal" => {
-            Err(anyhow::anyhow!("{tool} is handled by the daemon"))
-        }
+        "update_plan"
+        | "request_user_input"
+        | "tool_search"
+        | "goals"
+        | "request_permissions"
+        | "context"
+        | "sleep" => Err(anyhow::anyhow!("{tool} is handled by the daemon")),
         "apply_patch" => patch(args, cwd, config).await,
         // The daemon routes model `exec_command` calls through the process
         // registry. This synchronous path serves `shell.run` and other host
         // callers that want a bounded command.
         "exec_command" => exec_command(args, cwd, config, cancel, sandbox_root).await,
         "write_stdin" | "view_image" => Err(anyhow::anyhow!("{tool} is handled by the daemon")),
-        "mcp_list_resources" | "mcp_read_resource" | "mcp_prompt" => {
-            Err(anyhow::anyhow!("{tool} is handled by the daemon"))
-        }
+        "mcp" => Err(anyhow::anyhow!("{tool} is handled by the daemon")),
         other => Err(anyhow::anyhow!("unknown tool {other:?}")),
     };
     match result {
@@ -4533,30 +4373,6 @@ fn truncate(text: &str, max: usize) -> String {
 /// Longest a single `sleep` call may wait, in milliseconds (12 hours).
 pub const MAX_SLEEP_MS: i64 = 43_200_000;
 
-/// How long `wait_for_environment` waits before reporting `timed_out`.
-pub const ENVIRONMENT_WAIT_TIMEOUT_MS: u64 = 30_000;
-
-/// Wall-clock wording for `curr_time`, built from an injectable instant and
-/// timezone offset so a test can pin the exact RFC 3339 strings.
-pub fn curr_time_payload(now_ms: i64, offset_secs: i32) -> Value {
-    let epoch_seconds = now_ms.div_euclid(1000);
-    let utc = chrono::DateTime::from_timestamp(epoch_seconds, 0)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_default();
-    let local = chrono::DateTime::from_timestamp(epoch_seconds, 0)
-        .and_then(|dt| {
-            chrono::FixedOffset::east_opt(offset_secs)
-                .map(|offset| dt.with_timezone(&offset).to_rfc3339())
-        })
-        .unwrap_or_default();
-    json!({
-        "local": local,
-        "utc": utc,
-        "timezone_offset_secs": offset_secs,
-        "epoch_secs": epoch_seconds,
-    })
-}
-
 /// Parse `duration_ms` for `sleep`: an integer in `1..=MAX_SLEEP_MS`.
 /// Values outside the range are refused instead of silently clamped.
 pub fn parse_sleep_ms(args: &Value) -> Result<u64> {
@@ -4573,12 +4389,6 @@ pub fn parse_sleep_ms(args: &Value) -> Result<u64> {
     Ok(value as u64)
 }
 
-/// Whether an execution environment is ready. eixd has no deferred executor;
-/// `local` is the only known environment and is always ready.
-pub fn environment_ready(id: &str) -> bool {
-    id == "local"
-}
-
 /// Wait for a duration, waking early when the turn is cancelled.
 /// Returns `(elapsed_ms, interrupted)`.
 pub async fn run_sleep(duration_ms: u64, cancel: &crate::cancel::Cancel) -> (u64, bool) {
@@ -4593,72 +4403,16 @@ pub async fn run_sleep(duration_ms: u64, cancel: &crate::cancel::Cancel) -> (u64
     (started.elapsed().as_millis() as u64, interrupted)
 }
 
-/// Wait until an environment is ready, bounded by a timeout and the turn's
-/// cancellation. `ready` is injected so the wait path can be exercised
-/// without a real non-ready environment.
-pub async fn await_environment(
-    environment_id: &str,
-    ready: impl Fn() -> bool,
-    timeout: Duration,
-    cancel: &crate::cancel::Cancel,
-) -> Result<Value> {
-    let id = environment_id.trim();
-    if id.is_empty() {
-        bail!("wait_for_environment needs a non-empty `environment_id`");
-    }
-    if id != "local" {
-        bail!("unknown environment: {id}");
-    }
-    let deadline = Instant::now() + timeout;
-    loop {
-        if ready() {
-            return Ok(json!({
-                "environment_id": id,
-                "ready": true,
-                "interrupted": false,
-                "timed_out": false,
-            }));
-        }
-        if cancel.is_cancelled() {
-            return Ok(json!({
-                "environment_id": id,
-                "ready": false,
-                "interrupted": true,
-                "timed_out": false,
-            }));
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(json!({
-                "environment_id": id,
-                "ready": false,
-                "interrupted": false,
-                "timed_out": true,
-            }));
-        }
-        let wait = (deadline - now).min(Duration::from_millis(25));
-        tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
-            _ = cancel.cancelled() => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
-    fn navigation_tools_are_deferred_and_available_to_subagents() {
-        // Navigation is read-only and a child can use it, unlike MCP: those
-        // calls reach outside the workspace, so only the parent may make them.
-        assert!(super::is_optional("lsp"));
-        assert!(super::subagent_allowed("lsp"));
+    fn removed_tools_are_gone_and_mcp_stays_parent_only() {
+        // `lsp` was dropped shell-first: `rg` plus the compiler replace it.
+        assert!(!super::is_known("lsp"));
         assert!(super::optional_definitions()
             .iter()
-            .any(|tool| tool.function.name == "lsp"));
-        assert!(!super::subagent_definitions(true)
-            .iter()
-            .any(|tool| tool.function.name == "lsp"));
-        for name in ["mcp__server__write", "mcp_read_resource", "mcp_prompt"] {
+            .all(|tool| tool.function.name != "lsp"));
+        for name in ["mcp__server__write", "mcp"] {
             assert!(
                 !super::subagent_allowed(name),
                 "{name} must stay parent-only"
@@ -4688,8 +4442,13 @@ mod tests {
         // but fail before descriptions drift back into paragraphs. Adding
         // list_agents/followup_task/new_context moved it from 3,100; the three
         // goals tools and curr_time/sleep/wait_for_environment reach 3,670; removing
-        // read_file lowered it again.
-        assert!(tokens < 3_800, "built-in tool schemas are {tokens} tokens");
+        // read_file lowered it again; the codex-aligned multi-agent set
+        // (send_message/wait_agent/interrupt_agent, target/message params) reaches
+        // 3,947; merging answer/spawn_worker/mcp/goals into action tools and adding
+        // request_permissions reaches 4,038; deleting lsp/ready/curr_time/
+        // wait_for_environment, merging context/interrupt_agent/task_report and
+        // compressing the three largest descriptions reaches 3,529.
+        assert!(tokens < 3_600, "built-in tool schemas are {tokens} tokens");
     }
 
     #[test]
@@ -4719,10 +4478,7 @@ mod tests {
             "list_tasks",
             "task_report",
             "update_task",
-            "spawn_worker",
-            "report",
-            "answer_approval",
-            "answer_question",
+            "answer",
         ] {
             assert!(
                 names.contains(&expected.to_string()),
@@ -4740,7 +4496,9 @@ mod tests {
             assert!(names.contains(&tool.to_string()), "{tool}: {names:?}");
             assert!(!is_coordinator_only(tool), "{tool}");
         }
-        assert_eq!(names.len(), normal.len() + 10);
+        // 7 routing tools after report merged into task_report (spawn_worker
+        // and answer_approval/answer_question merged earlier).
+        assert_eq!(names.len(), normal.len() + 7);
         // With questions off the question tool disappears too.
         assert!(!coordinator_definitions_for(true, false)
             .iter()
@@ -4773,6 +4531,17 @@ mod tests {
             "git status",
             "git diff --cached",
             "ls -la 2>/dev/null",
+            // Shell-first reads and searches must stay provably read-only so
+            // they auto-allow in Plan mode and join parallel read segments.
+            "rg pattern",
+            "rg --files",
+            "grep -rn foo .",
+            "find . -name '*.rs'",
+            "ls -la",
+            "sed -n '1,20p' a.rs",
+            "nl -ba a.rs",
+            "head -20 a.rs",
+            "tail -20 a.rs",
         ] {
             assert!(
                 command_is_read_only(&json!({"cmd": command}), &cwd),
@@ -4787,6 +4556,18 @@ mod tests {
             "cargo test",
             "echo $(rm x)",
             "curl https://example.com",
+            // Write forms of the same families must never slip through.
+            "sed -i 's/a/b/' a.rs",
+            "find . -delete",
+            "find . -exec rm {} +",
+            "rg foo | xargs rm",
+            "echo x > a.rs",
+            "tee a.rs",
+            "rm a.rs",
+            "mv a b",
+            "cp a b",
+            "ls -la && rm a.rs",
+            "rg foo; rm a.rs",
         ] {
             assert!(
                 !command_is_read_only(&json!({"cmd": command}), &cwd),
@@ -4869,13 +4650,11 @@ mod tests {
             names,
             [
                 "update_plan",
-                "get_context_remaining",
+                "context",
                 "web_fetch",
                 "web_search",
                 "request_user_input",
-                "curr_time",
                 "sleep",
-                "wait_for_environment",
             ]
         );
         assert!(!names.contains(&"exec_command"));
@@ -4954,7 +4733,8 @@ mod tests {
         // Optional capabilities stay one `tool_search` away instead of riding
         // in every request: web, images, LSP, sub-agents, memory, context use,
         // and the MCP meta tools.
-        assert_eq!(optional.len(), 15);
+        // 16 before: -lsp -stop_agent -new_context -get_context_remaining +context
+        assert_eq!(optional.len(), 13);
         for tool in optional.iter() {
             assert!(is_optional(&tool.function.name));
             assert!(
@@ -4977,16 +4757,14 @@ mod tests {
         // and the sub-agent guardrail moved into its schema with it.
         for name in [
             "spawn_agent",
-            "agent_message",
-            "stop_agent",
+            "send_message",
+            "interrupt_agent",
+            "wait_agent",
             "list_agents",
             "followup_task",
-            "new_context",
+            "context",
             "memory",
-            "get_context_remaining",
-            "mcp_list_resources",
-            "mcp_read_resource",
-            "mcp_prompt",
+            "mcp",
         ] {
             assert!(
                 optional.iter().any(|tool| tool.function.name == name),
@@ -6041,16 +5819,16 @@ mod tests {
         for name in [
             "spawn_agent",
             "request_user_input",
-            "ready",
             "memory",
             "view_image",
             "web_fetch",
             "web_search",
-            "get_context_remaining",
             "list_agents",
             "followup_task",
-            "new_context",
-            "mcp_list_resources",
+            "wait_agent",
+            "interrupt_agent",
+            "request_permissions",
+            "mcp",
         ] {
             assert!(
                 subagent_definitions(true)
@@ -6062,14 +5840,7 @@ mod tests {
         for spec in TOOL_SPECS {
             assert_eq!(parallel_safe(spec.name), spec.parallel_safe);
         }
-        for name in [
-            "memory",
-            "view_image",
-            "web_fetch",
-            "web_search",
-            "lsp",
-            "get_context_remaining",
-        ] {
+        for name in ["memory", "view_image", "web_fetch", "web_search", "context"] {
             assert!(subagent_allowed(name));
             assert!(optional_definitions()
                 .iter()
@@ -6137,16 +5908,82 @@ mod tests {
         assert_eq!(
             summarize(
                 "followup_task",
-                &json!({"agent_id": "abcdef123456", "prompt": "x"})
+                &json!({"target": "abcdef123456", "message": "x"})
             ),
             "followup_task abcdef123456"
         );
         assert_eq!(summarize("list_agents", &json!({})), "list_agents");
-        assert_eq!(summarize("new_context", &json!({})), "new_context");
+        assert_eq!(
+            summarize("context", &json!({"action": "new"})),
+            "context new"
+        );
         assert!(hard_mutating("apply_patch"));
         assert!(hard_mutating("write_stdin"));
         assert!(!hard_mutating("exec_command"));
         assert!(!hard_mutating("view_image"));
+    }
+
+    #[test]
+    fn multi_agent_tools_follow_the_codex_names_and_params() {
+        // Names and parameter shapes mirror codex's multi_agent_v2 surface.
+        let defs = definitions();
+        let find = |name: &str| {
+            defs.iter()
+                .find(|tool| tool.function.name == name)
+                .unwrap_or_else(|| panic!("{name} missing from the tool table"))
+        };
+        for name in [
+            "spawn_agent",
+            "send_message",
+            "followup_task",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ] {
+            let _tool = find(name);
+            assert!(is_optional(name), "{name} must stay optional");
+        }
+        // A sub-agent may message its parent or siblings, but cannot spawn
+        // further children (depth limit 1), so only send_message carries the
+        // sub-agent gate; optional tools are still deferred out of the turn
+        // list, so check the spec flag rather than the derived list.
+        assert!(subagent_allowed("send_message"));
+        assert!(!subagent_allowed("spawn_agent"));
+        assert!(!is_known("agent_message"), "old name must be gone");
+        assert_eq!(
+            find("spawn_agent").function.parameters["required"],
+            json!(["message"])
+        );
+        assert_eq!(
+            find("send_message").function.parameters["required"],
+            json!(["target", "message"])
+        );
+        assert_eq!(
+            find("followup_task").function.parameters["required"],
+            json!(["target", "message"])
+        );
+        assert_eq!(
+            find("wait_agent").function.parameters["required"],
+            json!(["targets"])
+        );
+        assert_eq!(
+            find("interrupt_agent").function.parameters["required"],
+            json!(["target"])
+        );
+        // Old names remain aliases for one release: agent_message -> send_message.
+        let mut call = test_call("agent_message", "{}");
+        repair_tool_call(&mut call);
+        assert_eq!(call.function.name, "send_message");
+        // Old parameter names still normalize onto the codex ones.
+        let mut call = test_call("spawn_agent", r#"{"prompt":"x","name":"scout"}"#);
+        repair_tool_call(&mut call);
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args["message"], "x");
+        assert_eq!(args["task_name"], "scout");
+        let mut call = test_call("send_message", r#"{"agent_id":"a1","message":"hi"}"#);
+        repair_tool_call(&mut call);
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args["target"], "a1");
     }
 
     #[test]
@@ -6190,50 +6027,156 @@ mod tests {
     }
 
     #[test]
-    fn goal_tools_are_registered_with_their_required_parameters() {
+    fn goals_tool_is_registered_with_its_required_parameters() {
         let definitions = definitions();
+        let goals = definitions
+            .iter()
+            .find(|tool| tool.function.name == "goals")
+            .expect("goals is missing from the tool table");
+        assert!(is_known("goals"));
+        assert_eq!(
+            goals.function.parameters["required"],
+            json!(["action"]),
+            "{goals:?}"
+        );
+        assert_eq!(
+            goals.function.parameters["properties"]["action"]["enum"],
+            json!(["get", "create", "update"])
+        );
+        assert_eq!(
+            goals.function.parameters["properties"]["status"]["enum"],
+            json!(["active", "paused", "complete"])
+        );
+        assert!(
+            goals.function.parameters["properties"]["objective"]["type"] == "string",
+            "{goals:?}"
+        );
+        for old in ["goals_get_goal", "goals_create_goal", "goals_update_goal"] {
+            assert!(!is_known(old), "{old} must be gone");
+        }
+        assert_eq!(summarize("goals", &json!({"action": "get"})), "goals get");
+        assert_eq!(
+            summarize(
+                "goals",
+                &json!({"action": "create", "objective": "ship it"})
+            ),
+            "goals create: ship it"
+        );
+        assert_eq!(
+            summarize("goals", &json!({"action": "update", "status": "complete"})),
+            "goals status=complete"
+        );
+    }
+
+    #[test]
+    fn merged_and_new_tools_expose_actions_and_parameters() {
+        // The merged tools replaced their old single-purpose names; the old
+        // names are no longer ToolSpecs (only repair aliases for old prompts).
+        for old in [
+            "goals_get_goal",
+            "goals_create_goal",
+            "goals_update_goal",
+            "mcp_list_resources",
+            "mcp_read_resource",
+            "mcp_prompt",
+            "answer_approval",
+            "answer_question",
+            "spawn_worker",
+        ] {
+            assert!(!is_known(old), "{old} must be gone from TOOL_SPECS");
+        }
+        for name in [
+            "goals",
+            "mcp",
+            "answer",
+            "request_permissions",
+            "spawn_task",
+        ] {
+            assert!(is_known(name), "{name} missing");
+        }
+        // Gates: goals/answer keep their old face; mcp/request_permissions are
+        // deferred; request_permissions is shared (both normal and coordinator).
+        assert!(!is_optional("goals") && !is_coordinator_only("goals"));
+        assert!(is_optional("mcp"));
+        assert!(is_optional("request_permissions"));
+        assert!(is_coordinator_only("answer"));
+        let definitions = definitions();
+        let coordinators = coordinator_definitions_for(true, true);
         let find = |name: &str| {
             definitions
                 .iter()
+                .chain(coordinators.iter())
                 .find(|tool| tool.function.name == name)
-                .unwrap_or_else(|| panic!("{name} is missing from the tool table"))
+                .unwrap_or_else(|| panic!("{name} missing"))
         };
-        for name in ["goals_get_goal", "goals_create_goal", "goals_update_goal"] {
-            assert!(is_known(name), "{name} has no ToolSpec");
-        }
-        // `goals_get_goal` takes no required argument.
-        let get = find("goals_get_goal");
-        assert!(get.function.parameters.get("required").is_none(), "{get:?}");
-        // `goals_create_goal` requires `objective`.
-        let create = find("goals_create_goal");
+        let spawn = find("spawn_task");
         assert_eq!(
-            create.function.parameters["required"],
-            json!(["objective"]),
-            "{create:?}"
+            spawn.function.parameters["properties"]["worker"]["type"],
+            "boolean"
         );
         assert_eq!(
-            create.function.parameters["properties"]["objective"]["type"],
+            spawn.function.parameters["required"],
+            json!(["title", "body"])
+        );
+        let permissions = find("request_permissions");
+        assert_eq!(
+            permissions.function.parameters["required"],
+            json!(["reason"])
+        );
+        assert_eq!(
+            permissions.function.parameters["properties"]["reason"]["type"],
             "string"
         );
-        // `goals_update_goal` lists objective and status and requires one at call time.
-        let update = find("goals_update_goal");
-        let properties = update.function.parameters["properties"]
-            .as_object()
-            .expect("update goal properties");
-        for field in ["objective", "status"] {
-            assert!(properties.contains_key(field), "{field} missing");
-        }
-        assert_eq!(properties["status"]["enum"].as_array().unwrap().len(), 3);
-
-        // Summaries name the target the approval card would show.
-        assert_eq!(summarize("goals_get_goal", &json!({})), "goals_get_goal");
+        let answer = find("answer");
         assert_eq!(
-            summarize("goals_create_goal", &json!({"objective": "ship it"})),
-            "goals_create_goal: ship it"
+            answer.function.parameters["required"],
+            json!(["action", "session_id"])
         );
         assert_eq!(
-            summarize("goals_update_goal", &json!({"status": "complete"})),
-            "goals_update_goal status=complete"
+            answer.function.parameters["properties"]["action"]["enum"],
+            json!(["approval", "question"])
+        );
+        let mcp = find("mcp");
+        assert_eq!(mcp.function.parameters["required"], json!(["action"]));
+        assert_eq!(
+            mcp.function.parameters["properties"]["action"]["enum"],
+            json!([
+                "list_resources",
+                "read_resource",
+                "list_prompts",
+                "get_prompt"
+            ])
+        );
+        // Merged old names are gone, not aliases: a stale prompt using them
+        // lands on the unknown-tool path instead of a call missing `action`.
+        for old in [
+            "goals_get_goal",
+            "goals_create_goal",
+            "goals_update_goal",
+            "mcp_list_resources",
+            "mcp_read_resource",
+            "mcp_prompt",
+            "answer_approval",
+            "answer_question",
+        ] {
+            let mut call = test_call(old, "{}");
+            repair_tool_call(&mut call);
+            assert_eq!(call.function.name, old, "{old} must stay unknown");
+        }
+        assert_eq!(
+            summarize(
+                "answer",
+                &json!({"action": "approval", "approval_id": "abcdef123456"})
+            ),
+            "answer approval abcdef123456"
+        );
+        assert_eq!(
+            summarize("mcp", &json!({"action": "list_resources", "server": "m"})),
+            "mcp list_resources m"
+        );
+        assert_eq!(
+            summarize("request_permissions", &json!({"reason": "network"})),
+            "request_permissions: network"
         );
     }
 
@@ -6767,7 +6710,7 @@ mod tests {
     }
 
     #[test]
-    fn time_and_wait_tools_are_registered_with_required_parameters() {
+    fn sleep_is_registered_and_time_tools_are_gone() {
         let definitions = definitions();
         let find = |name: &str| {
             definitions
@@ -6775,12 +6718,11 @@ mod tests {
                 .find(|tool| tool.function.name == name)
                 .unwrap_or_else(|| panic!("{name} is missing from the tool table"))
         };
-        for name in ["curr_time", "sleep", "wait_for_environment"] {
-            assert!(is_known(name), "{name} has no ToolSpec");
-            assert!(chat_allowed(name), "{name} must be usable in chat");
+        for gone in ["curr_time", "wait_for_environment", "ready", "lsp"] {
+            assert!(!is_known(gone), "{gone} must be gone from TOOL_SPECS");
         }
-        let curr = find("curr_time");
-        assert!(curr.function.parameters.get("required").is_none());
+        assert!(is_known("sleep"));
+        assert!(chat_allowed("sleep"), "sleep must be usable in chat");
         let sleep = find("sleep");
         assert_eq!(
             sleep.function.parameters["required"],
@@ -6795,42 +6737,10 @@ mod tests {
             sleep.function.parameters["properties"]["duration_ms"]["maximum"],
             json!(MAX_SLEEP_MS)
         );
-        let wait = find("wait_for_environment");
-        assert_eq!(
-            wait.function.parameters["required"],
-            json!(["environment_id"]),
-            "{wait:?}"
-        );
-        assert_eq!(
-            wait.function.parameters["properties"]["environment_id"]["type"],
-            "string"
-        );
-        assert_eq!(summarize("curr_time", &json!({})), "curr_time");
         assert_eq!(
             summarize("sleep", &json!({"duration_ms": 250})),
             "sleep 250ms"
         );
-        assert_eq!(
-            summarize("wait_for_environment", &json!({"environment_id": "local"})),
-            "wait_for_environment local"
-        );
-    }
-
-    #[test]
-    fn curr_time_formats_an_injected_clock() {
-        let epoch = curr_time_payload(0, 0);
-        assert_eq!(epoch["utc"], "1970-01-01T00:00:00Z");
-        assert_eq!(epoch["local"], "1970-01-01T00:00:00+00:00");
-        assert_eq!(epoch["epoch_secs"], 0);
-        assert_eq!(epoch["timezone_offset_secs"], 0);
-
-        // 1_700_000_000 s is 2023-11-14T22:13:20Z; in +08:00 it is 06:13:20
-        // the next day. Sub-second milliseconds truncate to the epoch second.
-        let pinned = curr_time_payload(1_700_000_000_123, 8 * 3600);
-        assert_eq!(pinned["utc"], "2023-11-14T22:13:20Z");
-        assert_eq!(pinned["local"], "2023-11-15T06:13:20+08:00");
-        assert_eq!(pinned["epoch_secs"], 1_700_000_000_i64);
-        assert_eq!(pinned["timezone_offset_secs"], 28_800);
     }
 
     #[test]
@@ -6881,52 +6791,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn wait_for_environment_handles_local_unknown_timeout_and_cancel() {
-        let cancel = crate::cancel::Cancel::new();
-        let ready = await_environment(
-            "local",
-            || environment_ready("local"),
-            Duration::from_millis(50),
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert_eq!(ready["environment_id"], "local");
-        assert_eq!(ready["ready"], true);
-        assert_eq!(ready["timed_out"], false);
-        assert_eq!(ready["interrupted"], false);
-
-        let err = await_environment("ci", || true, Duration::from_millis(50), &cancel)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown environment: ci"), "{err}");
-        let err = await_environment("  ", || true, Duration::from_millis(50), &cancel)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("non-empty"), "{err}");
-
-        // A never-ready environment ends at the timeout, not in a spin.
-        let timed_out = await_environment("local", || false, Duration::from_millis(30), &cancel)
-            .await
-            .unwrap();
-        assert_eq!(timed_out["ready"], false);
-        assert_eq!(timed_out["timed_out"], true);
-        assert_eq!(timed_out["interrupted"], false);
-
-        // A cancelled wait reports interruption instead of timing out.
-        let cancel = crate::cancel::Cancel::new();
-        cancel.cancel();
-        let interrupted = await_environment("local", || false, Duration::from_secs(30), &cancel)
-            .await
-            .unwrap();
-        assert_eq!(interrupted["ready"], false);
-        assert_eq!(interrupted["interrupted"], true);
-        assert_eq!(interrupted["timed_out"], false);
-    }
-
     fn test_call(name: &str, arguments: &str) -> ToolCall {
         ToolCall {
             id: "call-1".to_string(),
@@ -6960,11 +6824,92 @@ mod tests {
     }
 
     #[test]
-    fn repair_tool_call_fixes_json_framing_and_scalar_shapes() {
-        let mut call = test_call("curr_time", "");
-        repair_tool_call(&mut call);
-        assert_eq!(call.function.arguments, "{}");
+    fn context_interrupt_and_task_report_cover_their_actions() {
+        for gone in [
+            "lsp",
+            "ready",
+            "curr_time",
+            "wait_for_environment",
+            "new_context",
+            "get_context_remaining",
+            "stop_agent",
+            "report",
+        ] {
+            assert!(!is_known(gone), "{gone} must be gone from TOOL_SPECS");
+            assert!(
+                definitions()
+                    .iter()
+                    .chain(coordinator_only_definitions().iter())
+                    .all(|tool| tool.function.name != gone),
+                "{gone} must not appear in any schema list"
+            );
+        }
+        let defs = definitions();
+        let coord = coordinator_only_definitions();
+        let find = |name: &str| {
+            defs.iter()
+                .chain(coord.iter())
+                .find(|tool| tool.function.name == name)
+                .unwrap_or_else(|| panic!("{name} missing"))
+        };
+        let context = find("context");
+        assert!(is_optional("context") && chat_allowed("context") && subagent_allowed("context"));
+        assert_eq!(
+            context.function.parameters["properties"]["action"]["enum"],
+            json!(["new", "remaining"])
+        );
+        assert_eq!(context.function.parameters["required"], json!(["action"]));
+        assert_eq!(
+            summarize("context", &json!({"action": "remaining"})),
+            "context remaining"
+        );
+        let interrupt = find("interrupt_agent");
+        assert_eq!(interrupt.function.parameters["required"], json!(["target"]));
+        assert!(interrupt.function.parameters["properties"]["reason"]["type"] == "string");
+        assert_eq!(
+            summarize("interrupt_agent", &json!({"target": "abcdef123456"})),
+            "interrupt_agent abcdef123456"
+        );
+        let report = find("task_report");
+        assert!(is_coordinator_only("task_report"));
+        assert_eq!(report.function.parameters["required"], json!(["action"]));
+        assert_eq!(
+            report.function.parameters["properties"]["action"]["enum"],
+            json!(["read", "status"])
+        );
+        assert_eq!(
+            summarize(
+                "task_report",
+                &json!({"action": "read", "task_id": "abcdef123456"})
+            ),
+            "task_report abcdef123456"
+        );
+        assert_eq!(
+            summarize(
+                "task_report",
+                &json!({"action": "status", "text": "blocked on X"})
+            ),
+            "task_report status: blocked on X"
+        );
+        // Sleep stays; the three time tools are gone.
+        assert!(is_known("sleep") && chat_allowed("sleep"));
+        assert!(!is_known("curr_time") && !is_known("wait_for_environment"));
+        // Compressed schemas keep required params and key semantics.
+        let spawn = find("spawn_task");
+        assert_eq!(
+            spawn.function.parameters["required"],
+            json!(["title", "body"])
+        );
+        assert!(spawn.function.description.contains("read-only probe"));
+        assert!(spawn.function.description.contains("empty write set"));
+        let update = find("update_task");
+        assert_eq!(update.function.parameters["required"], json!(["task_id"]));
+        let ask = find("request_user_input");
+        assert_eq!(ask.function.parameters["required"], json!(["questions"]));
+    }
 
+    #[test]
+    fn repair_tool_call_fixes_json_framing_and_scalar_shapes() {
         let mut call = test_call("list_agents", "null");
         repair_tool_call(&mut call);
         assert_eq!(call.function.arguments, "{}");

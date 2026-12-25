@@ -533,9 +533,6 @@ impl Daemon {
         // `ready` follows the integration feature, not this session's worktree
         // state: adding the schema after a mid-session worktree creation would
         // rewrite the cached tool prefix.
-        if !self.config.load().integration.enabled {
-            definitions.retain(|tool| tool.function.name != "ready");
-        }
         // Routing tools belong to the coordinator. They live in the base schema
         // list so the coordinator can have them, so every other turn has to
         // drop them explicitly.
@@ -3227,18 +3224,21 @@ impl Daemon {
             bail!("sub-agents cannot spawn further sub-agents (depth limit is 1)");
         }
         let prompt = args
-            .get("prompt")
+            .get("message")
+            .or_else(|| args.get("prompt"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|prompt| !prompt.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("spawn_agent needs a non-empty `prompt`"))?;
+            .ok_or_else(|| anyhow::anyhow!("spawn_agent needs a non-empty `message`"))?;
         let label = args
-            .get("name")
+            .get("task_name")
+            .or_else(|| args.get("name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|label| !label.is_empty());
         let requested_agent = args
-            .get("agent")
+            .get("agent_type")
+            .or_else(|| args.get("agent"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|agent| !agent.is_empty());
@@ -3488,6 +3488,100 @@ impl Daemon {
         Ok(json!({ "agents": agents }).to_string())
     }
 
+    /// `wait_agent`: block (bounded by timeout_ms) until the listed children
+    /// leave the busy state, returning the settled agents.
+    pub(super) async fn wait_agent_outer(
+        self: &Arc<Self>,
+        parent_id: &str,
+        parent_turn: &str,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<String> {
+        let event = self
+            .store
+            .append_event_async(
+                parent_id,
+                EventKind::ToolCall,
+                payload(&ToolCallPayload {
+                    call_id: call.id.clone(),
+                    tool: "wait_agent".to_string(),
+                    arguments: args.clone(),
+                }),
+            )
+            .await?;
+        self.emit_event(&event);
+        let started = Instant::now();
+        let result = self.wait_agent_inner(parent_id, args).await;
+        let (ok, output) = match result {
+            Ok(output) => (true, output),
+            Err(err) => (false, format!("{err:#}")),
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        self.record_tool_result(parent_id, call, ok, false, &output, duration_ms)?;
+        self.emit_value(
+            "tool.completed",
+            json!({
+                "session_id": parent_id,
+                "turn_id": parent_turn,
+                "call_id": call.id,
+                "tool": "wait_agent",
+                "ok": ok,
+                "denied": false,
+                "duration_ms": duration_ms,
+            }),
+        );
+        Ok(output)
+    }
+
+    async fn wait_agent_inner(&self, parent_id: &str, args: &Value) -> Result<String> {
+        let targets: Vec<String> = args
+            .get("targets")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            bail!("wait_agent needs a non-empty `targets` array");
+        }
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(30_000)
+            .clamp(1, 600_000);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let rows: Vec<Value> = targets
+                .iter()
+                .map(|id| {
+                    let status = self
+                        .require_session(id)
+                        .map(|session| session.status.as_str().to_string())
+                        .unwrap_or_else(|_| "missing".to_string());
+                    json!({ "agent_id": id, "status": status })
+                })
+                .collect();
+            let all_settled = targets.iter().all(|id| {
+                self.require_session(id)
+                    .map(|session| !session.status.is_busy())
+                    .unwrap_or(true)
+            });
+            if all_settled || Instant::now() >= deadline {
+                return Ok(json!({
+                    "agents": rows,
+                    "timed_out": !all_settled && Instant::now() >= deadline,
+                    "parent": parent_id,
+                })
+                .to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// `followup_task`: run another turn on a child this parent spawned and
     /// wait for the answer, so the parent does not pay for a fresh spawn.
     pub(super) async fn followup_agent_outer(
@@ -3544,18 +3638,20 @@ impl Daemon {
         args: &Value,
     ) -> Result<String> {
         let prompt = args
-            .get("prompt")
+            .get("message")
+            .or_else(|| args.get("prompt"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|prompt| !prompt.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("followup_task needs a non-empty `prompt`"))?;
+            .ok_or_else(|| anyhow::anyhow!("followup_task needs a non-empty `message`"))?;
         let agent_id = args
-            .get("agent_id")
+            .get("target")
+            .or_else(|| args.get("agent_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| {
-                anyhow::anyhow!("followup_task needs `agent_id` from spawn_agent or list_agents")
+                anyhow::anyhow!("followup_task needs `target` from spawn_agent or list_agents")
             })?;
         let parent = self.require_session(parent_id)?;
         if parent.origin == SessionOrigin::Agent {
@@ -3565,11 +3661,11 @@ impl Daemon {
         if child.origin != SessionOrigin::Agent || child.parent_id.as_deref() != Some(parent_id) {
             bail!("{agent_id} is not a sub-agent you spawned");
         }
-        // One turn per child at a time. `agent_message` already queues into a
+        // One turn per child at a time. `send_message` already queues into a
         // running child; running a second turn here would interleave history.
         if child.status.is_busy() {
             bail!(
-                "sub-agent {} is still running; wait for it or use agent_message",
+                "sub-agent {} is still running; wait for it or use send_message",
                 child.name
             );
         }
@@ -3579,7 +3675,7 @@ impl Daemon {
             let mut turns = self.turns.lock().await;
             if turns.contains_key(&child.id) {
                 bail!(
-                    "sub-agent {} is still running; wait for it or use agent_message",
+                    "sub-agent {} is still running; wait for it or use send_message",
                     child.name
                 );
             }

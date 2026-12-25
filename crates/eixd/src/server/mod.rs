@@ -4374,10 +4374,10 @@ impl Daemon {
                 text.push_str(&format!("\n- ({} more cards)", cards.len() - 10));
             }
             text.push_str(
-                "\nAnswer with `answer_approval` or `answer_question`, passing the owning \
-                 session id and card id. Forward the user's answer unchanged: do not decide the \
-                 worker's card yourself. If the user already answered it in the worker session, \
-                 the tool returns accepted=false; just stop.",
+                "\nAnswer with `answer` (`action=approval` or `action=question`), passing the \
+                 owning session id and card id. Forward the user's answer unchanged: do not \
+                 decide the worker's card yourself. If the user already answered it in the \
+                 worker session, the tool returns accepted=false; just stop.",
             );
         }
         text.push_str(
@@ -4582,7 +4582,7 @@ impl Daemon {
         if queued > 0 && !has_worker {
             out.push_str(
                 "\nNo worker session can take this work, so queued tasks cannot be dispatched. \
-                 Use `spawn_worker`, or cancel the tasks that should not run.",
+                 Pass `worker: true` to `spawn_task`, or cancel the tasks that should not run.",
             );
         }
         out.push_str(

@@ -1494,6 +1494,8 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "parallelize independent `exec_command`",
         "search with `rg` or `rg --files`",
         "sed -n 'a,bp'",
+        "never use Python to dump large files",
+        "especially file reads with `cat`, `rg`, `sed`, `ls`, `git show`, `nl`, `wc`",
         "Optimize for concurrency",
         "patch unrelated files together",
         "fan out independent `spawn_agent` children",
@@ -1538,7 +1540,7 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "`view_image`",
         "`write_stdin`",
         "`git log` / `git blame`",
-        "Optional tools (web, images, LSP, sub-agents, memory, context) and MCP/plugin tools stay hidden",
+        "Optional tools (web, images, sub-agents, memory, context) and MCP/plugin tools stay hidden",
         "Workspace facts are already in context",
         "`spawn_agent` is for speed: delegate independent, well-scoped work",
         "Children share the workspace",
@@ -1580,6 +1582,14 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     assert!(concise_prompt.contains("often explains more than prose"));
     assert!(concise_prompt.contains("skip it when a sentence suffices"));
     assert!(concise_prompt.contains("Label the figure in English"));
+    assert!(
+        concise_prompt.contains("never dump large files with Python"),
+        "{concise_prompt}"
+    );
+    assert!(
+        concise_prompt.contains("reads with `cat`, `rg`, `sed`, `ls`, `git show`, `nl`, `wc`"),
+        "{concise_prompt}"
+    );
     assert!(concise_prompt.contains("Mode: Build"));
     assert!(!concise_prompt.contains("## How to work"));
 
@@ -2202,8 +2212,8 @@ fn optional_builtins_are_discoverable_through_tool_search() {
     assert_eq!(web[0].function.name, "web_search");
     let fetch = search_deferred_tools(&deferred, "fetch url http text", 1);
     assert_eq!(fetch[0].function.name, "web_fetch");
-    let lsp = search_deferred_tools(&deferred, "diagnostics language server", 1);
-    assert_eq!(lsp[0].function.name, "lsp");
+    let context = search_deferred_tools(&deferred, "context window remaining", 1);
+    assert_eq!(context[0].function.name, "context");
     let image = search_deferred_tools(&deferred, "look at an image file", 1);
     assert_eq!(image[0].function.name, "view_image");
 }
@@ -2285,13 +2295,12 @@ fn retry_delay_applies_class_specific_backoff() {
 #[test]
 fn retries_only_transient_idempotent_tool_failures() {
     assert!(tool_retry_safe("web_fetch"));
-    assert!(tool_retry_safe("mcp_read_resource"));
+    assert!(tool_retry_safe("mcp"));
     assert!(!tool_retry_safe("exec_command"));
     assert!(!tool_retry_safe("write_stdin"));
     assert!(!tool_retry_safe("apply_patch"));
     assert!(!tool_retry_safe("mcp__payments__charge"));
     assert!(!tool_retry_safe("mcp__files__read"));
-    assert!(tool_retry_safe("lsp"));
 
     assert!(tool_error_is_transient(
         "cannot fetch https://example.test: connection reset by peer"
@@ -2795,15 +2804,7 @@ fn no_retried_tool_can_hold_a_write_permit() {
     // read-only, so it never takes a permit in the first place.
     let config = Config::default();
     let cwd = Path::new("/workspace");
-    for tool in [
-        "web_fetch",
-        "web_search",
-        "lsp",
-        "view_image",
-        "mcp_read_resource",
-        "mcp_list_resources",
-        "mcp_prompt",
-    ] {
+    for tool in ["web_fetch", "web_search", "view_image", "mcp"] {
         assert!(tool_retry_safe(tool), "{tool} is retried");
         let risk = crate::permissions::assess_tool(tool, &json!({}), cwd, &config, false);
         assert!(

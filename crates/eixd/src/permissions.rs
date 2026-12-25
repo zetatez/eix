@@ -107,7 +107,7 @@ pub fn assess_tool(
     mcp_known: bool,
 ) -> RiskAssessment {
     match tool {
-        "lsp" | "view_image" => {
+        "view_image" => {
             let raw = args
                 .get("path")
                 .or_else(|| args.get("file_path"))
@@ -262,6 +262,33 @@ pub fn assess_tool(
             }
             risk
         }
+        "request_permissions" => {
+            let mut risk = RiskAssessment::new();
+            risk.add(
+                RiskCategory::Privilege,
+                RiskLevel::High,
+                "requests extra access outside the sandbox".to_string(),
+            );
+            risk
+        }
+        "mcp" => {
+            let mut risk = RiskAssessment::new();
+            if eix_core::redact::contains_placeholder(&args.to_string()) {
+                risk.add(
+                    RiskCategory::SecretExfil,
+                    RiskLevel::Critical,
+                    "MCP arguments contain a withheld secret placeholder".to_string(),
+                );
+                risk.hard_deny = true;
+                return risk;
+            }
+            risk.add(
+                RiskCategory::Read,
+                RiskLevel::Low,
+                "reads an MCP resource".to_string(),
+            );
+            risk
+        }
         tool if tool.starts_with(eix_core::PLUGIN_TOOL_PREFIX) => {
             let mut risk = RiskAssessment::new();
             if eix_core::redact::contains_placeholder(&args.to_string()) {
@@ -294,16 +321,7 @@ pub fn assess_tool(
                 risk.hard_deny = true;
                 return risk;
             }
-            if matches!(
-                tool,
-                crate::mcp::LIST_RESOURCES | crate::mcp::READ_RESOURCE | crate::mcp::PROMPT
-            ) {
-                risk.add(
-                    RiskCategory::Read,
-                    RiskLevel::Low,
-                    "reads an MCP resource".to_string(),
-                );
-            } else if mcp_known && mcp_read_only_tool(tool) {
+            if mcp_known && mcp_read_only_tool(tool) {
                 risk.add(
                     RiskCategory::Read,
                     RiskLevel::Low,
@@ -781,6 +799,60 @@ mod tests {
             false,
         );
         assert_eq!(read.action, PermissionAction::Allow);
+        // Shell-first reads and searches are auto-allowed in Plan mode.
+        for command in [
+            "rg pattern",
+            "rg --files",
+            "grep -rn foo .",
+            "find . -name '*.rs'",
+            "ls -la",
+            "sed -n '1,20p' a.rs",
+            "nl -ba a.rs",
+            "head -20 a.rs",
+            "tail -20 a.rs",
+        ] {
+            let decision = decide(
+                "exec_command",
+                &json!({"cmd": command}),
+                Path::new("/tmp/eix-perm"),
+                &config,
+                SessionMode::Plan,
+                &[],
+                false,
+            );
+            assert_eq!(
+                decision.action,
+                PermissionAction::Allow,
+                "{command} must auto-allow in Plan: {decision:?}"
+            );
+        }
+        // Their write forms are denied in Plan mode.
+        for command in [
+            "sed -i 's/a/b/' a.rs",
+            "find . -delete",
+            "find . -exec rm {} +",
+            "rg foo | xargs rm",
+            "echo x > a.rs",
+            "tee a.rs",
+            "rm a.rs",
+            "mv a b",
+            "cp a b",
+        ] {
+            let decision = decide(
+                "exec_command",
+                &json!({"cmd": command}),
+                Path::new("/tmp/eix-perm"),
+                &config,
+                SessionMode::Plan,
+                &[],
+                false,
+            );
+            assert_eq!(
+                decision.action,
+                PermissionAction::Deny,
+                "{command} must be denied in Plan: {decision:?}"
+            );
+        }
         let write = decide(
             "apply_patch",
             &patch("src/main.rs"),
@@ -801,6 +873,44 @@ mod tests {
             false,
         );
         assert_eq!(network.action, PermissionAction::Deny);
+    }
+
+    #[test]
+    fn request_permissions_asks_in_build_and_is_denied_in_plan() {
+        let config = config();
+        let cwd = Path::new("/tmp/eix-perm");
+        let build = decide(
+            "request_permissions",
+            &json!({"reason": "needs network"}),
+            cwd,
+            &config,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(build.action, PermissionAction::Ask, "{build:?}");
+        assert!(build.risk.categories.contains(&RiskCategory::Privilege));
+        let plan = decide(
+            "request_permissions",
+            &json!({"reason": "needs network"}),
+            cwd,
+            &config,
+            SessionMode::Plan,
+            &[],
+            false,
+        );
+        assert_eq!(plan.action, PermissionAction::Deny, "{plan:?}");
+        // The merged mcp tool stays a low-risk read.
+        let mcp = decide(
+            "mcp",
+            &json!({"action": "list_resources"}),
+            cwd,
+            &config,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(mcp.action, PermissionAction::Allow, "{mcp:?}");
     }
 
     #[test]
@@ -841,7 +951,7 @@ mod tests {
             ("web_search", json!({"query": "rust 2026"})),
             ("web_fetch", json!({"url": "https://example.com"})),
             ("update_plan", json!({"plan": []})),
-            ("get_context_remaining", json!({})),
+            ("context", json!({"action": "remaining"})),
             ("request_user_input", json!({"questions": []})),
         ] {
             let decision = decide(

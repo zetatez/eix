@@ -482,7 +482,7 @@ async fn followup_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>
             } else if used_tool(&value, "list_agents") {
                 let id = latest_agents().expect("list_agents result carries an id");
                 tool_call_event(
-                    json!({"agent_id": id, "prompt": "child two"}),
+                    json!({"target": id, "message": "child two"}),
                     "followup_task",
                     "call_follow",
                 )
@@ -490,7 +490,7 @@ async fn followup_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>
                 tool_call_event(json!({}), "list_agents", "call_list")
             } else if used_tool(&value, "tool_search") {
                 tool_call_event(
-                    json!({"prompt": "child work", "name": "scout"}),
+                    json!({"message": "child work", "task_name": "scout"}),
                     "spawn_agent",
                     "call_spawn",
                 )
@@ -617,10 +617,10 @@ async fn new_context_provider(listener: TcpListener) {
             let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let text = last_user_text(&value);
             let events = if text == "first task" {
-                if used_tool(&value, "new_context") {
+                if used_tool(&value, "context") {
                     final_text("first done")
-                } else if has_tool(&value, "new_context") {
-                    tool_call_event(json!({}), "new_context", "call_context")
+                } else if has_tool(&value, "context") {
+                    tool_call_event(json!({"action": "new"}), "context", "call_context")
                 } else {
                     tool_call_event(
                         json!({"query": "start a new context window"}),
