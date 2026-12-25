@@ -425,7 +425,7 @@ fn warning_ink_is_readable_on_a_light_preset_at_every_depth() {
 }
 
 #[test]
-fn split_diff_tints_the_whole_changed_cell_on_a_light_preset() {
+fn split_diff_marks_changed_cells_with_ink_only_on_a_light_preset() {
     let light = preset("light-eix");
     let lines = vec![
         "@@ -1 +1 @@".to_string(),
@@ -435,15 +435,17 @@ fn split_diff_tints_the_whole_changed_cell_on_a_light_preset() {
     theme::with_depth(theme::Depth::TrueColor, || {
         let rows = split_diff_rows(&lines, 40, light);
         let pair = &rows[1];
-        let expected = (
-            light.paint(theme::Slot::DiffDeleteBgLight, theme::Depth::TrueColor),
-            light.paint(theme::Slot::DiffAddBgLight, theme::Depth::TrueColor),
-        );
-        assert!(expected.0.is_some() && expected.1.is_some());
-        assert_eq!(pair.spans[0].style.bg, expected.0);
-        assert_eq!(pair.spans[1].style.bg, expected.0);
-        assert_eq!(pair.spans[3].style.bg, expected.1);
-        assert_eq!(pair.spans[4].style.bg, expected.1);
+        // No coloured block: every cell keeps the page background, and the
+        // delete/add columns are told apart by ink.
+        for span in &pair.spans {
+            assert!(
+                matches!(span.style.bg, None | Some(Color::Reset)),
+                "changed cell must not paint a background: {:?}",
+                span.style.bg
+            );
+        }
+        assert_eq!(pair.spans[0].style.fg, Some(composer_danger(light)));
+        assert_eq!(pair.spans[3].style.fg, Some(composer_success(light)));
     });
     theme::with_depth(theme::Depth::Plain, || {
         let rows = split_diff_rows(&lines, 40, light);

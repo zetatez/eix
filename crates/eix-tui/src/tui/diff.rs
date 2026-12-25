@@ -50,11 +50,10 @@ pub(super) fn highlight_diff(
     lines: &[String],
     path_hint: Option<&str>,
     theme: Theme,
-    base: Color,
+    _base: Color,
 ) -> Vec<Line<'static>> {
     let depth = theme::depth();
     let plain = depth == Depth::Plain;
-    let (add_bg, delete_bg) = diff_backgrounds(base, theme, depth);
     // Semantic slots through the depth ladder: a preset overrides the slot, and
     // the terminal's own capability decides whether it becomes RGB, a 256/16
     // index, or no colour at all. `Reset` is "whatever the terminal uses", so a
@@ -94,45 +93,47 @@ pub(super) fn highlight_diff(
             rows.push(plain_row(
                 line,
                 Style::default().fg(header_fg).add_modifier(Modifier::BOLD),
-                base,
             ));
             continue;
         }
         if let Some(rest) = line.strip_prefix("--- ") {
             reset_highlighters(&mut old, &mut new, rest, theme);
-            rows.push(plain_row(line, Style::default().fg(delete_fg), base));
+            rows.push(plain_row(line, Style::default().fg(delete_fg)));
             continue;
         }
         if let Some(rest) = line.strip_prefix("+++ ") {
             reset_highlighters(&mut old, &mut new, rest, theme);
-            rows.push(plain_row(line, Style::default().fg(add_fg), base));
+            rows.push(plain_row(line, Style::default().fg(add_fg)));
             continue;
         }
         if line.starts_with("@@") {
-            rows.push(plain_row(line, Style::default().fg(header_fg), base));
+            rows.push(plain_row(line, Style::default().fg(header_fg)));
             continue;
         }
         if is_meta_line(line) {
-            rows.push(plain_row(line, Style::default().fg(muted), base));
+            rows.push(plain_row(line, Style::default().fg(muted)));
             continue;
         }
         let Some(marker) = line.chars().next() else {
-            rows.push(plain_row(line, Style::default().fg(text_fg), base));
+            rows.push(plain_row(line, Style::default().fg(text_fg)));
             continue;
         };
         // The marker is a char, not a byte: a diff line can start with a
         // multi-byte character (`马…`), and slicing at index 1 would panic
         // inside it. Skip exactly the marker's own length.
         let text = &line[marker.len_utf8()..];
-        let (marker_fg, background, highlighter) = match marker {
+        // Added and deleted rows are told apart by ink, never by a fill: the
+        // row keeps the page background and the marker/body take the diff
+        // colour (`DiffAddFg` / `DiffDeleteFg`).
+        let (marker_fg, body_fg, highlighter) = match marker {
             '+' => (
                 if plain { text_fg } else { add_fg },
-                if plain { base } else { add_bg },
+                if plain { text_fg } else { add_fg },
                 Some(&mut new),
             ),
             '-' => (
                 if plain { text_fg } else { delete_fg },
-                if plain { base } else { delete_bg },
+                if plain { text_fg } else { delete_fg },
                 Some(&mut old),
             ),
             ' ' => {
@@ -140,23 +141,23 @@ pub(super) fn highlight_diff(
                 if let Some(old) = old.as_mut() {
                     old.spans(text);
                 }
-                (muted, base, Some(&mut new))
+                (muted, text_fg, Some(&mut new))
             }
             // Not diff syntax at all, e.g. "git diff failed".
             _ => {
-                rows.push(plain_row(line, Style::default().fg(text_fg), base));
+                rows.push(plain_row(line, Style::default().fg(text_fg)));
                 continue;
             }
         };
         let mut spans = Vec::new();
         spans.push(Span::styled(
             marker.to_string(),
-            Style::default().fg(marker_fg).bg(background),
+            Style::default().fg(marker_fg),
         ));
         // In plain mode the syntax colours would be invisible anyway; keep the
         // body ink so the marker stays the only difference.
         let body = if plain { None } else { highlighter };
-        spans.extend(content_spans(body, text, text_fg, background));
+        spans.extend(content_spans(body, text, body_fg));
         rows.push(Line::from(spans));
     }
     rows
@@ -195,26 +196,25 @@ fn is_meta_line(line: &str) -> bool {
     PREFIXES.iter().any(|prefix| line.starts_with(prefix))
 }
 
-fn plain_row(text: &str, style: Style, base: Color) -> Line<'static> {
-    Line::from(Span::styled(text.to_string(), style.bg(base)))
+fn plain_row(text: &str, style: Style) -> Line<'static> {
+    Line::from(Span::styled(text.to_string(), style))
 }
 
 fn content_spans(
     highlighter: Option<&mut Option<CodeHighlighter>>,
     text: &str,
     fallback: Color,
-    background: Color,
 ) -> Vec<Span<'static>> {
     let Some(highlighter) = highlighter.and_then(Option::as_mut) else {
         return vec![Span::styled(
             text.to_string(),
-            Style::default().fg(fallback).bg(background),
+            Style::default().fg(fallback),
         )];
     };
     highlighter
         .spans(text)
         .into_iter()
-        .map(|span| Span::styled(span.content.into_owned(), span.style.bg(background)))
+        .map(|span| Span::styled(span.content.into_owned(), span.style))
         .collect()
 }
 
@@ -543,9 +543,6 @@ fn layout(rows: &[DiffRow], width: usize, indent: &str) -> Option<(usize, usize)
 pub(super) struct DiffRenderer {
     indent: String,
     theme: Theme,
-    base_bg: Color,
-    add_bg: Color,
-    delete_bg: Color,
     num_width: usize,
     text_width: usize,
     full_width: usize,
@@ -566,16 +563,12 @@ impl DiffRenderer {
         path: &str,
         theme: Theme,
         indent: &str,
-        base_bg: Color,
+        _base_bg: Color,
     ) -> Option<Self> {
         let (num_width, text_width) = layout(rows, width, indent)?;
-        let (add_bg, delete_bg) = diff_backgrounds(base_bg, theme, theme::depth());
         Some(Self {
             indent: indent.to_string(),
             theme,
-            base_bg,
-            add_bg,
-            delete_bg,
             num_width,
             text_width,
             full_width: width.saturating_sub(glyphs::width(indent)),
@@ -672,8 +665,8 @@ impl DiffRenderer {
         let text = truncate_cells(text, self.full_width);
         let text = pad_to(&text, self.full_width);
         Line::from(vec![
-            Span::styled(self.indent.clone(), Style::default().bg(self.base_bg)),
-            Span::styled(text, style.bg(self.base_bg)),
+            Span::styled(self.indent.clone(), Style::default()),
+            Span::styled(text, style),
         ])
     }
 
@@ -686,43 +679,28 @@ impl DiffRenderer {
     ) -> Line<'static> {
         let old_changed = old.is_some() && new != old;
         let new_changed = new.is_some() && old != new;
-        let old_bg = if old_changed {
-            self.delete_bg
-        } else {
-            self.base_bg
-        };
-        let new_bg = if new_changed {
-            self.add_bg
-        } else {
-            self.base_bg
-        };
 
-        let mut spans = vec![Span::styled(
-            self.indent.clone(),
-            Style::default().bg(self.base_bg),
-        )];
+        let mut spans = vec![Span::styled(self.indent.clone(), Style::default())];
         spans.extend(side_spans(
             &mut self.old_highlighter,
             old_no,
             if old_changed { "-" } else { " " },
             old,
-            old_bg,
+            old_changed,
             self.num_width,
             self.text_width,
             self.theme,
         ));
         spans.push(Span::styled(
             separator(),
-            Style::default()
-                .fg(self.theme.slot_color(Slot::TextMuted, theme::depth()))
-                .bg(self.base_bg),
+            Style::default().fg(self.theme.slot_color(Slot::TextMuted, theme::depth())),
         ));
         spans.extend(side_spans(
             &mut self.new_highlighter,
             new_no,
             if new_changed { "+" } else { " " },
             new,
-            new_bg,
+            new_changed,
             self.num_width,
             self.text_width,
             self.theme,
@@ -737,7 +715,7 @@ fn side_spans(
     number: Option<usize>,
     marker: &'static str,
     text: Option<&str>,
-    background: Color,
+    changed: bool,
     num_width: usize,
     text_width: usize,
     theme: Theme,
@@ -746,31 +724,42 @@ fn side_spans(
     let Some(text) = text else {
         spans.push(Span::styled(
             " ".repeat(num_width + 3 + text_width),
-            Style::default().bg(background),
+            Style::default(),
         ));
         return spans;
     };
     let number = number
         .map(|number| format!("{number:>num_width$}"))
         .unwrap_or_else(|| " ".repeat(num_width));
-    let marker_color = if marker == "-" {
-        theme.slot_color(Slot::DiffDeleteFg, theme::depth())
-    } else if marker == "+" {
-        theme.slot_color(Slot::DiffAddFg, theme::depth())
+    let changed_color = if changed {
+        if marker == "-" {
+            theme.slot_color(Slot::DiffDeleteFg, theme::depth())
+        } else {
+            theme.slot_color(Slot::DiffAddFg, theme::depth())
+        }
     } else {
         theme.slot_color(Slot::TextMuted, theme::depth())
     };
+    // Changed rows are painted by ink alone; the cell keeps the page
+    // background so there is no coloured block. Unchanged rows use the row's
+    // natural syntax colours.
+    let ink = |style: Style| {
+        if changed {
+            style.fg(changed_color)
+        } else {
+            style
+        }
+    };
     spans.push(Span::styled(
         format!("{number} "),
-        Style::default()
-            .fg(theme.slot_color(Slot::TextMuted, theme::depth()))
-            .bg(background),
+        Style::default().fg(if changed {
+            changed_color
+        } else {
+            theme.slot_color(Slot::TextMuted, theme::depth())
+        }),
     ));
-    spans.push(Span::styled(
-        marker,
-        Style::default().fg(marker_color).bg(background),
-    ));
-    spans.push(Span::styled(" ", Style::default().bg(background)));
+    spans.push(Span::styled(marker, Style::default().fg(changed_color)));
+    spans.push(Span::styled(" ", Style::default()));
 
     let expanded = text.replace('\t', "    ");
     let mut used = 0;
@@ -782,55 +771,23 @@ fn side_spans(
         let width = glyphs::width(content.as_str());
         if used + width <= text_width {
             used += width;
-            spans.push(Span::styled(content, span.style.bg(background)));
+            spans.push(Span::styled(content, ink(span.style)));
             continue;
         }
         let remaining = text_width - used;
         let mut clipped = take_cells(&content, remaining.saturating_sub(1));
         clipped.push('…');
         used += glyphs::width(clipped.as_str());
-        spans.push(Span::styled(clipped, span.style.bg(background)));
+        spans.push(Span::styled(clipped, ink(span.style)));
         break;
     }
     if used < text_width {
         spans.push(Span::styled(
             " ".repeat(text_width - used),
-            Style::default().bg(background),
+            Style::default(),
         ));
     }
     spans
-}
-
-/// Row tint for added and deleted lines.
-///
-/// The tint comes from the semantic slots, so a page that is dark gets the dark
-/// pair and a light page the light pair; the foreground stays
-/// `DiffAddFg`/`DiffDeleteFg`, which a preset *can* override, because an ink is
-/// readable on either. The background slots deliberately have no `[theme]` key:
-/// a preset's `diff_add` is a saturated ink, and painting a row with it would
-/// leave the text unreadable.
-fn diff_backgrounds(base: Color, theme: Theme, depth: Depth) -> (Color, Color) {
-    // A reset base means the terminal background; an opaque row would cover
-    // whatever the user chose there.
-    if base == Color::Reset || depth == Depth::Plain {
-        return (Color::Reset, Color::Reset);
-    }
-    let (add, delete) = if luminance(base) > 0.6 {
-        // A 16-colour terminal has no second green/red pair: the light tints
-        // quantise onto `Success`(10) and `Danger`(9), so a tinted row would
-        // read as status green/red. Drop the fill and let the `+`/`-` markers
-        // carry the change.
-        if depth == Depth::Ansi16 {
-            return (Color::Reset, Color::Reset);
-        }
-        (Slot::DiffAddBgLight, Slot::DiffDeleteBgLight)
-    } else {
-        (Slot::DiffAddBg, Slot::DiffDeleteBg)
-    };
-    (
-        theme.paint(add, depth).unwrap_or(Color::Reset),
-        theme.paint(delete, depth).unwrap_or(Color::Reset),
-    )
 }
 
 fn truncate_cells(text: &str, max: usize) -> String {
@@ -1032,6 +989,42 @@ mod tests {
         assert!(row.contains("let answer = 2;"));
         assert!(row.find("let answer = 1;") < row.find("let answer = 2;"));
         assert!(row.contains('│'));
+        // No row paints a background fill; the changed cells are told apart by
+        // ink alone, and the `-`/`+` markers keep that same ink.
+        let theme = Theme::default();
+        for span in &lines[1].spans {
+            assert!(
+                matches!(span.style.bg, None | Some(Color::Reset)),
+                "side-by-side diff must not paint a background: {:?}",
+                span.style.bg
+            );
+        }
+        let delete_fg = theme.slot_color(Slot::DiffDeleteFg, theme::depth());
+        let add_fg = theme.slot_color(Slot::DiffAddFg, theme::depth());
+        let markers: Vec<_> = lines[1]
+            .spans
+            .iter()
+            .filter(|span| span.content.as_ref() == "-" || span.content.as_ref() == "+")
+            .map(|span| span.style.fg)
+            .collect();
+        assert_eq!(markers, vec![Some(delete_fg), Some(add_fg)]);
+        // Syntax highlighting splits the code into several spans; every
+        // non-empty content span on a changed row is painted with one of the
+        // two diff inks.
+        let sep = separator();
+        let inks: Vec<_> = lines[1]
+            .spans
+            .iter()
+            .filter(|span| !span.content.trim().is_empty() && span.content.as_ref() != sep)
+            .map(|span| span.style.fg)
+            .collect();
+        assert!(!inks.is_empty());
+        assert!(
+            inks.iter()
+                .all(|fg| *fg == Some(delete_fg) || *fg == Some(add_fg)),
+            "changed cells must use diff ink: {inks:?}"
+        );
+        assert!(inks.contains(&Some(delete_fg)) && inks.contains(&Some(add_fg)));
     }
 
     #[test]
@@ -1050,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn highlight_diff_keeps_a_row_per_line_and_tints_both_sides() {
+    fn highlight_diff_keeps_a_row_per_line_and_marks_changes_with_ink() {
         let raw = lines(&[
             "diff --git a/src/lib.rs b/src/lib.rs",
             "--- a/src/lib.rs",
@@ -1063,81 +1056,119 @@ mod tests {
         let rows = highlight_diff(&raw, None, Theme::default(), base);
         // One row per input line keeps the overlay's scroll offsets valid.
         assert_eq!(rows.len(), raw.len());
-        let (add_bg, delete_bg) = diff_backgrounds(base, Theme::default(), theme::depth());
         assert_eq!(rows[4].spans[0].content.as_ref(), "-");
-        assert_eq!(rows[4].spans[0].style.bg, Some(delete_bg));
+        // Changed rows are painted by ink only: no span carries a fill, and
+        // the marker takes the delete/add colour.
+        assert_eq!(rows[4].spans[0].style.bg, None);
+        assert_eq!(
+            rows[4].spans[0].style.fg,
+            Some(theme::Slot::DiffDeleteFg.fallback())
+        );
         assert_eq!(rows[5].spans[0].content.as_ref(), "+");
-        assert_eq!(rows[5].spans[0].style.bg, Some(add_bg));
+        assert_eq!(rows[5].spans[0].style.bg, None);
+        assert_eq!(
+            rows[5].spans[0].style.fg,
+            Some(theme::Slot::DiffAddFg.fallback())
+        );
         // The marker is decoration; the code itself still reads as a diff.
         assert_eq!(text(&rows[4]), "-let old = 1;");
         assert_eq!(text(&rows[5]), "+let new = 2;");
     }
 
     #[test]
-    fn reset_diff_backgrounds_do_not_tint_the_terminal() {
-        assert_eq!(
-            diff_backgrounds(Color::Reset, Theme::default(), theme::depth()),
-            (Color::Reset, Color::Reset)
-        );
+    fn changed_rows_paint_no_background_tint() {
+        let raw = lines(&["@@ -1,1 +1,1 @@", "-let old = 1;", "+let new = 2;"]);
+        let theme = Theme::default();
+        let rows = highlight_diff(&raw, None, theme, diff_base(theme));
+        for row in &rows {
+            for span in &row.spans {
+                assert!(
+                    matches!(span.style.bg, None | Some(Color::Reset)),
+                    "a diff row must not paint a background tint: {:?}",
+                    span.style.bg
+                );
+            }
+        }
     }
 
-    /// At 256 colours the row tints must be the semantic pair (23 and 59), and
-    /// they must differ from each other and from the page.
+    /// At 256 colours the diff markers keep their semantic ink pair and paint
+    /// no background fill.
     #[test]
-    fn diff_rows_are_tinted_with_the_semantic_backgrounds() {
+    fn diff_rows_use_the_semantic_inks_without_a_background() {
         let raw = lines(&["@@ -1,1 +1,1 @@", "-let old = 1;", "+let new = 2;"]);
         let theme = Theme::default();
         let base = Color::Rgb(18, 18, 18);
         let (delete, add) = theme::with_depth(Depth::Ansi256, || {
             let rows = highlight_diff(&raw, None, theme, base);
-            (rows[1].spans[0].style.bg, rows[2].spans[0].style.bg)
+            (
+                (rows[1].spans[0].style.bg, rows[1].spans[0].style.fg),
+                (rows[2].spans[0].style.bg, rows[2].spans[0].style.fg),
+            )
         });
-        assert_eq!(add, Some(Color::Indexed(23)), "add tint");
-        assert_eq!(delete, Some(Color::Indexed(59)), "delete tint");
-        assert_ne!(add, delete, "add and delete must not share a tint");
-        assert_ne!(add, Some(base), "the tint must differ from the page");
+        assert_eq!(delete.0, None, "delete row paints no background");
+        assert_eq!(add.0, None, "add row paints no background");
+        assert_eq!(
+            delete.1,
+            Some(theme::downgrade(
+                theme.color(Slot::DiffDeleteFg),
+                Depth::Ansi256
+            )),
+            "delete ink"
+        );
+        assert_eq!(
+            add.1,
+            Some(theme::downgrade(
+                theme.color(Slot::DiffAddFg),
+                Depth::Ansi256
+            )),
+            "add ink"
+        );
+        assert_ne!(delete.1, add.1, "add and delete must not share an ink");
     }
 
     #[test]
-    fn light_presets_use_the_light_diff_tints() {
+    fn light_presets_use_the_diff_inks_without_a_background() {
         let base = Color::Rgb(255, 255, 255);
-        for preset in ["light-github", "light-eix"] {
+        for (preset, add_hex, delete_hex) in [
+            (
+                "light-github",
+                Color::Rgb(0x1a, 0x7f, 0x37),
+                Color::Rgb(0xcf, 0x22, 0x2e),
+            ),
+            (
+                "light-eix",
+                Color::Rgb(0x49, 0x7f, 0x43),
+                Color::Rgb(0xe2, 0x1b, 0x25),
+            ),
+        ] {
             let theme = Theme::from_config(&eix_core::ThemeConfig {
                 preset: Some(preset.to_string()),
                 ..Default::default()
             });
-            let (add_bg, delete_bg) = diff_backgrounds(base, theme, Depth::TrueColor);
-            assert_eq!(add_bg, Slot::DiffAddBgLight.fallback(), "{preset} add tint");
+            let raw = lines(&["@@ -1,1 +1,1 @@", "-old", "+new"]);
+            let rows =
+                theme::with_depth(Depth::TrueColor, || highlight_diff(&raw, None, theme, base));
+            assert_eq!(rows[1].spans[0].style.bg, None, "{preset} delete bg");
+            assert_eq!(rows[2].spans[0].style.bg, None, "{preset} add bg");
             assert_eq!(
-                delete_bg,
-                Slot::DiffDeleteBgLight.fallback(),
-                "{preset} delete tint"
+                rows[1].spans[0].style.fg,
+                Some(delete_hex),
+                "{preset} delete ink"
             );
-            assert_eq!(add_bg, Color::Rgb(205, 248, 216));
-            assert_eq!(delete_bg, Color::Rgb(255, 220, 220));
+            assert_eq!(rows[2].spans[0].style.fg, Some(add_hex), "{preset} add ink");
         }
     }
 
-    /// At 16 colours the light tints would quantise onto `Success`(10) and
-    /// `Danger`(9): the rows drop their fill and keep the `+`/`-` markers.
+    /// At 16 colours the diff ink pair maps to bright green/red and no fill is
+    /// painted; the `+`/`-` markers survive.
     #[test]
     fn sixteen_colors_drop_the_light_diff_tint_and_keep_the_markers() {
         let theme = Theme::default();
         let base = Color::Rgb(250, 250, 250);
-        assert_eq!(
-            diff_backgrounds(base, theme, Depth::Ansi16),
-            (Color::Reset, Color::Reset)
-        );
-        let add_light = theme.slot_color(Slot::DiffAddBgLight, Depth::Ansi16);
-        let delete_light = theme.slot_color(Slot::DiffDeleteBgLight, Depth::Ansi16);
         let success = theme.slot_color(Slot::Success, Depth::Ansi16);
         let danger = theme.slot_color(Slot::Danger, Depth::Ansi16);
-        assert_eq!(add_light, Color::Reset);
-        assert_eq!(delete_light, Color::Reset);
         assert_eq!(success, Color::Indexed(10));
         assert_eq!(danger, Color::Indexed(9));
-        assert_ne!(theme::ansi16(add_light), theme::ansi16(success));
-        assert_ne!(theme::ansi16(delete_light), theme::ansi16(danger));
 
         let raw = lines(&["@@ -1,1 +1,1 @@", "-old", "+new"]);
         let (delete, add) = theme::with_depth(Depth::Ansi16, || {
@@ -1146,8 +1177,8 @@ mod tests {
         });
         assert_eq!(delete.spans[0].content.as_ref(), "-");
         assert_eq!(add.spans[0].content.as_ref(), "+");
-        assert_eq!(delete.spans[0].style.bg, Some(Color::Reset));
-        assert_eq!(add.spans[0].style.bg, Some(Color::Reset));
+        assert_eq!(delete.spans[0].style.bg, None);
+        assert_eq!(add.spans[0].style.bg, None);
         assert_eq!(delete.spans[0].style.fg, Some(Color::Indexed(9)));
         assert_eq!(add.spans[0].style.fg, Some(Color::Indexed(10)));
     }
@@ -1165,18 +1196,22 @@ mod tests {
                 (
                     rows[1].spans[0].content.to_string(),
                     rows[1].spans[0].style.bg,
+                    rows[1].spans[0].style.fg,
                 ),
                 (
                     rows[2].spans[0].content.to_string(),
                     rows[2].spans[0].style.bg,
+                    rows[2].spans[0].style.fg,
                 ),
             )
         });
         assert_eq!(delete.0, "-");
         assert_eq!(add.0, "+");
-        // No semantic tint survives: the row keeps the page background.
-        assert_eq!(delete.1, Some(base));
-        assert_eq!(add.1, Some(base));
+        // No hue survives at all: no background fill and the plain ink.
+        assert_eq!(delete.1, None);
+        assert_eq!(add.1, None);
+        assert_eq!(delete.2, Some(Color::Reset));
+        assert_eq!(add.2, Some(Color::Reset));
         assert!(theme.paint(Slot::DiffAddFg, Depth::Plain).is_none());
     }
 

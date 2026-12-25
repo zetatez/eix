@@ -524,7 +524,7 @@ environment once, in this order:
    nearest xterm-256 index, with neutral greys on the 24-step grey ramp and everything else in the
    6×6×6 cube.
 4. otherwise → **16 colors**: colors collapse to the nearest of the 16 base ANSI entries, so
-   several semantic slots (diff tints, panels, selection backgrounds) end up sharing a hue and are
+   several semantic slots (panels, selection backgrounds, diff inks) end up sharing a hue and are
    told apart by glyphs and layout instead.
 
 The depth is read once at startup and cached for the whole run, so changing `NO_COLOR`,

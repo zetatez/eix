@@ -179,8 +179,6 @@ pub enum Slot {
     Success,
     Warning,
     Danger,
-    DiffAddBg,
-    DiffDeleteBg,
     /// Inline-code ink on a light page.
     InlineCodeLight,
     /// Inline-code ink on a dark or transparent page.
@@ -191,11 +189,6 @@ pub enum Slot {
     PromptAccent,
     /// Selected-row tint.
     SelectionBg,
-    /// Diff row tint on a light page. Separate from [`Slot::DiffAddBg`] because
-    /// a dark tint under dark text is unreadable; these stay out of
-    /// [`Slot::ALL`], which asserts the semantic roles are distinct.
-    DiffAddBgLight,
-    DiffDeleteBgLight,
     /// Diff foreground: the `[theme] diff_add`/`diff_delete` keys are inks, not
     /// fills, so they get their own slots instead of colouring a background.
     DiffAddFg,
@@ -229,15 +222,13 @@ impl Slot {
     /// live here as aliases for `Theme::background` / `panel-or-stripe`; every
     /// call site reads those fields directly, so the aliases were removed.
     #[cfg(test)]
-    pub const ALL: [Slot; 10] = [
+    pub const ALL: [Slot; 8] = [
         Slot::Text,
         Slot::TextMuted,
         Slot::Accent,
         Slot::Success,
         Slot::Warning,
         Slot::Danger,
-        Slot::DiffAddBg,
-        Slot::DiffDeleteBg,
         Slot::PromptWarn,
         Slot::OverlayBg,
     ];
@@ -252,15 +243,11 @@ impl Slot {
             Slot::Success => "success",
             Slot::Warning => "warning",
             Slot::Danger => "danger",
-            Slot::DiffAddBg => "diff_add_bg",
-            Slot::DiffDeleteBg => "diff_delete_bg",
             Slot::InlineCodeLight => "inline_code_light",
             Slot::InlineCodeDark => "inline_code_dark",
             Slot::QuietBorder => "quiet_border",
             Slot::PromptAccent => "prompt_accent",
             Slot::SelectionBg => "selection_bg",
-            Slot::DiffAddBgLight => "diff_add_bg_light",
-            Slot::DiffDeleteBgLight => "diff_delete_bg_light",
             Slot::DiffAddFg => "diff_add_fg",
             Slot::DiffDeleteFg => "diff_delete_fg",
             Slot::BadgeInk => "badge_ink",
@@ -286,15 +273,11 @@ impl Slot {
             Slot::Success => Color::Rgb(86, 182, 110),
             Slot::Warning => Color::Rgb(219, 166, 74),
             Slot::Danger => Color::Rgb(224, 108, 117),
-            Slot::DiffAddBg => Color::Rgb(22, 60, 32),
-            Slot::DiffDeleteBg => Color::Rgb(72, 26, 32),
             Slot::InlineCodeLight => Color::Rgb(0, 85, 119),
             Slot::InlineCodeDark => Color::Rgb(81, 168, 216),
             Slot::QuietBorder => Color::DarkGray,
             Slot::PromptAccent => Color::Reset,
             Slot::SelectionBg => Color::Rgb(58, 66, 84),
-            Slot::DiffAddBgLight => Color::Rgb(205, 248, 216),
-            Slot::DiffDeleteBgLight => Color::Rgb(255, 220, 220),
             Slot::DiffAddFg => Color::Rgb(126, 199, 149),
             Slot::DiffDeleteFg => Color::Rgb(231, 130, 132),
             Slot::BadgeInk => Color::Rgb(20, 22, 28),
@@ -324,9 +307,6 @@ impl Theme {
             // source, which is why it lives in `Slot::fallback`.
             Slot::Warning => None,
             Slot::Danger => self.error,
-            // A preset's `diff_add`/`diff_delete` are foreground inks; the row
-            // background is a tint derived from the page, never the ink itself.
-            Slot::DiffAddBg | Slot::DiffDeleteBg => None,
             Slot::DiffAddFg => self.diff_add,
             Slot::DiffDeleteFg => self.diff_delete,
             // The legacy composer roles reuse the muted/accent keys they always
@@ -343,8 +323,6 @@ impl Theme {
             Slot::InlineCodeLight
             | Slot::InlineCodeDark
             | Slot::SelectionBg
-            | Slot::DiffAddBgLight
-            | Slot::DiffDeleteBgLight
             | Slot::BadgeInk
             | Slot::BadgeInkLight
             | Slot::PromptUnread
@@ -363,13 +341,6 @@ impl Theme {
     pub fn paint(&self, slot: Slot, depth: Depth) -> Option<Color> {
         match depth {
             Depth::Plain => None,
-            // A 16-colour terminal has no second green/red pair: the light diff
-            // tints quantise onto `Success`(10) and `Danger`(9), so leaving the
-            // rows untinted keeps status green/red unambiguous and lets the
-            // `+`/`-` markers carry the change.
-            Depth::Ansi16 if matches!(slot, Slot::DiffAddBgLight | Slot::DiffDeleteBgLight) => {
-                Some(Color::Reset)
-            }
             depth => Some(downgrade(self.color(slot), depth)),
         }
     }
@@ -695,7 +666,9 @@ mod tests {
 
     /// At 256 colors every semantic slot must land on its own index: a status
     /// trio that collapses to one index is unreadable. The expected indices are
-    /// spelled out so a palette edit has to justify itself.
+    /// spelled out so a palette edit has to justify itself. The list shrank
+    /// from 10 to 8 when the diff row background fills were removed: added and
+    /// deleted rows are told apart by ink only.
     #[test]
     fn every_semantic_slot_has_its_own_256_color_index() {
         let theme = Theme::default();
@@ -706,8 +679,6 @@ mod tests {
             (Slot::Success, 114),
             (Slot::Warning, 179),
             (Slot::Danger, 174),
-            (Slot::DiffAddBg, 23),
-            (Slot::DiffDeleteBg, 59),
             (Slot::PromptWarn, 186),
             (Slot::OverlayBg, 234),
         ];
@@ -742,14 +713,9 @@ mod tests {
             ansi256(theme.color(Slot::Warning)),
             ansi256(theme.color(Slot::Danger))
         );
-        // `OverlayBg` must be a neutral grey and must not collide with the
-        // dark-green diff fill (the old Rgb(24, 26, 32) quantised to 23).
+        // `OverlayBg` must be a neutral grey.
         assert_eq!(ansi256(Slot::OverlayBg.fallback()), 234);
         assert_eq!(Slot::OverlayBg.fallback(), Color::Rgb(30, 30, 30));
-        assert_ne!(
-            ansi256(Slot::OverlayBg.fallback()),
-            ansi256(Slot::DiffAddBg.fallback())
-        );
         assert_eq!(ansi256(Slot::PromptWarn.fallback()), 186);
     }
 
@@ -917,9 +883,11 @@ mod tests {
         for slot in Slot::ALL {
             let _ = at16(slot);
         }
+        // The diff pair is foreground ink now; it still must stay distinct
+        // from the status trio at 16 colours.
         assert_ne!(
-            ansi16(at16(Slot::DiffAddBg)),
-            ansi16(at16(Slot::DiffDeleteBg))
+            ansi16(at16(Slot::DiffAddFg)),
+            ansi16(at16(Slot::DiffDeleteFg))
         );
         assert_ne!(ansi16(at16(Slot::Success)), ansi16(at16(Slot::Warning)));
         assert_ne!(ansi16(at16(Slot::Warning)), ansi16(at16(Slot::Danger)));
@@ -927,8 +895,6 @@ mod tests {
         assert_eq!(ansi16(at16(Slot::Success)), 10);
         assert_eq!(ansi16(at16(Slot::Warning)), 11);
         assert_eq!(ansi16(at16(Slot::Danger)), 9);
-        assert_eq!(ansi16(at16(Slot::DiffAddBg)), 2);
-        assert_eq!(ansi16(at16(Slot::DiffDeleteBg)), 1);
     }
 
     /// The depth ladder: true color when advertised, else 256, else 16, and

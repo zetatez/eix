@@ -922,35 +922,12 @@ pub(super) fn file_line(
 /// raw: `-z` output is NUL-separated and must not be trimmed.
 /// Pair a unified diff into two columns, lazygit's `W`: removed lines on the
 /// left, added lines on the right, context repeated on both sides so a rewrite
-/// reads as one row instead of two distant ones.
-fn split_diff_backgrounds(theme: Theme) -> (Color, Color) {
-    let depth = theme::depth();
-    if depth == theme::Depth::Plain {
-        return (Color::Reset, Color::Reset);
-    }
-    let Some(base) = theme.background.and_then(theme::rgb) else {
-        return (Color::Reset, Color::Reset);
-    };
-    let light = relative_luminance(base) > 0.6;
-    // A 16-colour terminal has no second green/red pair; keep the markers as
-    // the only change signal, matching the unified diff.
-    if light && depth == theme::Depth::Ansi16 {
-        return (Color::Reset, Color::Reset);
-    }
-    let (delete_slot, add_slot) = if light {
-        (theme::Slot::DiffDeleteBgLight, theme::Slot::DiffAddBgLight)
-    } else {
-        (theme::Slot::DiffDeleteBg, theme::Slot::DiffAddBg)
-    };
-    (
-        theme.paint(delete_slot, depth).unwrap_or(Color::Reset),
-        theme.paint(add_slot, depth).unwrap_or(Color::Reset),
-    )
-}
-
+/// reads as one row instead of two distant ones. Changed cells are told apart
+/// by ink only (`DiffDeleteFg` / `DiffAddFg`); no fill is painted.
 pub(super) fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> Vec<Line<'static>> {
     let half = width.saturating_sub(3).max(8) / 2;
-    let (delete_bg, add_bg) = split_diff_backgrounds(theme);
+    let delete_ink = composer_danger(theme);
+    let add_ink = composer_success(theme);
     let mut rows = Vec::with_capacity(lines.len());
     let mut index = 0;
     while index < lines.len() {
@@ -1017,31 +994,15 @@ pub(super) fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> V
             let right_cell = truncate(right, half);
             let left_pad = " ".repeat(half.saturating_sub(glyphs::width(left_cell.as_str())));
             let right_pad = " ".repeat(half.saturating_sub(glyphs::width(right_cell.as_str())));
-            let left_pad_style = if left.is_empty() {
-                Style::default()
-            } else {
-                Style::default().bg(delete_bg)
-            };
-            let right_pad_style = if right.is_empty() {
-                Style::default()
-            } else {
-                Style::default().bg(add_bg)
-            };
             rows.push(Line::from(vec![
-                Span::styled(
-                    left_cell,
-                    Style::default().fg(composer_danger(theme)).bg(delete_bg),
-                ),
-                Span::styled(left_pad, left_pad_style),
+                Span::styled(left_cell, Style::default().fg(delete_ink)),
+                Span::styled(left_pad, Style::default()),
                 Span::styled(
                     glyphs::split_sep(),
                     Style::default().fg(composer_muted(theme)),
                 ),
-                Span::styled(
-                    right_cell,
-                    Style::default().fg(composer_success(theme)).bg(add_bg),
-                ),
-                Span::styled(right_pad, right_pad_style),
+                Span::styled(right_cell, Style::default().fg(add_ink)),
+                Span::styled(right_pad, Style::default()),
             ]));
         }
     }
