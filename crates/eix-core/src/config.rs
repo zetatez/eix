@@ -5701,7 +5701,7 @@ mod tests {
             "compations",
             "projects",
             "provider_runtime",
-            "providers.llmgate",
+            "providers.llmstack",
             "session",
             "tools",
         ];
