@@ -325,7 +325,7 @@ every_turns = 5
 # cached in <data>/model_limits.json. Set an explicit value to cap large
 # models; anything below 128000 is raised to 128000, because a smaller request
 # cannot hold the system prompt, the instruction files and one tool round.
-budget_tokens = 0
+budget_tokens = 262144
 # Fixed headroom for the completion and estimate error. The reserve is raised
 # when provider_runtime.max_output_tokens needs more and is capped at half of
 # very small windows.
