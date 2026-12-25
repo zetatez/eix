@@ -677,7 +677,8 @@ impl App {
         if let Some(border_set) = border_set {
             block = block.border_set(border_set);
         }
-        if let Some(background) = theme.background {
+        let background = git_changes_background(theme);
+        if background != Color::Reset {
             block = block.style(Style::default().bg(background));
         }
         let inner = block.inner(area);

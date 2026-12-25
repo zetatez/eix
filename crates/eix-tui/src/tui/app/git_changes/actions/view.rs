@@ -591,8 +591,11 @@ impl App {
         }
         let theme = self.theme;
         // The preview stands in for the panes, so it borrows their background
-        // rather than the dialog one it would get as an overlay.
-        let background = theme.background.unwrap_or_else(|| dialog_background(theme));
+        // rather than the dialog one it would get as an overlay. Under the
+        // transparent `inherit` theme there is no page colour: keep the cell
+        // background transparent so the terminal background shows through, the
+        // same as the panes it replaces.
+        let background = git_changes_background(theme);
         let muted = Style::default().fg(composer_muted(theme)).bg(background);
         let title = self
             .git_changes
@@ -704,7 +707,7 @@ impl App {
     /// The rebase todo, drawn where the diff usually sits.
     pub(in crate::tui::app) fn draw_todo_view(&mut self, frame: &mut Frame, area: Rect) {
         let theme = self.theme;
-        let background = theme.background.unwrap_or_else(|| dialog_background(theme));
+        let background = git_changes_background(theme);
         let Some(todo) = self.git_changes.todo.as_ref() else {
             return;
         };

@@ -611,3 +611,86 @@ fn confirming_while_busy_keeps_the_prompt_and_arms_nothing() {
     assert!(app.git_changes.queued_ops.is_empty());
     assert!(app.status.contains("still running"), "{}", app.status);
 }
+
+/// The right-hand preview stands in for the panes: its page background must
+/// follow the same rule (palette page colour, or transparent under `inherit`),
+/// never the opaque overlay fallback a modal dialog uses.
+#[test]
+fn git_changes_preview_background_follows_the_palette_and_stays_transparent_under_inherit() {
+    let (mut app, dir) = preview_app();
+    app.git_changes.panel = Panel::Files;
+    app.git_changes.selected = 2;
+    app.refresh_git_changes_preview();
+    assert!(app.git_changes.preview.is_some(), "a preview is built");
+
+    let left = Rect::new(0, 0, 40, 20);
+    let right = Rect::new(40, 0, 60, 20);
+    let render = |app: &mut App| {
+        let backend = ratatui::backend::TestBackend::new(100, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                app.draw_git_changes(frame, left);
+                app.draw_git_changes_preview(frame, right);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    };
+
+    // Default `inherit`: both sides leave the cell background to the terminal.
+    app.theme = Theme::default();
+    let buffer = render(&mut app);
+    for (x, y) in [(45, 5), (60, 10), (90, 15)] {
+        assert_eq!(
+            buffer[(x, y)].bg,
+            Color::Reset,
+            "inherit preview interior ({x},{y}) must stay transparent"
+        );
+    }
+    for (x, y) in [(5, 5), (10, 10)] {
+        assert_eq!(
+            buffer[(x, y)].bg,
+            Color::Reset,
+            "inherit window interior ({x},{y}) must stay transparent"
+        );
+    }
+    // The cursor row keeps its selection tint.
+    let selection = git_changes_selection(app.theme, true);
+    assert_ne!(selection, Color::Reset);
+    assert!(
+        buffer.content.iter().any(|cell| cell.bg == selection),
+        "the selected row still paints its selection tint"
+    );
+
+    // A light palette fills the preview with its page colour.
+    let light = preset("light-eix");
+    app.theme = light;
+    let buffer = render(&mut app);
+    assert_eq!(
+        buffer[(45, 5)].bg,
+        Color::Rgb(252, 253, 253),
+        "light-eix page colour"
+    );
+    assert_eq!(buffer[(90, 15)].bg, Color::Rgb(252, 253, 253));
+    assert_eq!(buffer[(5, 5)].bg, Color::Rgb(252, 253, 253));
+
+    // A dark palette fills it with its own page colour.
+    app.theme = preset("dark-github");
+    let buffer = render(&mut app);
+    assert_eq!(
+        buffer[(45, 5)].bg,
+        Color::Rgb(13, 17, 23),
+        "dark-github page colour"
+    );
+
+    // Plain: no colour, background stays reset and the body is still text.
+    app.theme = Theme::default();
+    let buffer = theme::with_depth(theme::Depth::Plain, || render(&mut app));
+    assert_eq!(buffer[(45, 5)].bg, Color::Reset);
+    assert!(
+        buffer.content.iter().any(|cell| cell.symbol() != " "),
+        "plain rendering still draws text"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
