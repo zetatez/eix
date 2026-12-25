@@ -1421,8 +1421,8 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     // escape prompt the runtime notice reinforces, moving it to 1200. The
     // anti-survey contract ("never answer a request for work with
     // inspection alone") reinforces the escalating pressure notices, moving
-    // it to 1230. First-class read_file guidance adds one
-    // short line, moving it to 1250. The math contract now asks for explicit
+    // it to 1230. The shell-first search/read contract adds two short lines,
+    // moving it to 1290. The math contract now asks for explicit
     // assumptions, justified steps and display math instead of a sketch,
     // moving it to 1350. The concurrency contract (batch reads and commands,
     // patch unrelated files together, fan out sub-agents, collect the batch)
@@ -1491,7 +1491,9 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "A green test run ends the task",
         "no second run, warning-only rebuilds, `cargo clean`",
         "No temp tests, scratch files/crates, `/tmp` probes",
-        "parallelize independent `read_file`",
+        "parallelize independent `exec_command`",
+        "search with `rg` or `rg --files`",
+        "sed -n 'a,bp'",
         "Optimize for concurrency",
         "patch unrelated files together",
         "fan out independent `spawn_agent` children",
@@ -1644,23 +1646,47 @@ fn approval_and_tool_notes_ride_in_the_tail_directives() {
     let config = Config::default();
     let session = Session::new("id", "eix", "/home/me/eix");
     let tools = test_tools();
-    let head = stable_system_prompt(&config, "", &session, None);
-    // The cached head must not depend on the mode or the tool catalog.
-    assert!(!head.contains("## Approvals"), "{head}");
-    assert!(!head.contains("## Tools"), "{head}");
-    assert_eq!(stable_system_prompt(&config, "", &session, None), head);
+    // The bare cached head (4-arg form) still carries only the base contract.
+    let bare = stable_system_prompt(&config, "", &session, None);
+    assert!(!bare.contains("## Approvals"), "{bare}");
+    assert!(!bare.contains("## Tools"), "{bare}");
+    assert_eq!(stable_system_prompt(&config, "", &session, None), bare);
 
-    let build = session_directives(&config, &session, SessionMode::Build, &tools, &[]);
-    let plan = session_directives(&config, &session, SessionMode::Plan, &tools, &[]);
-    assert!(build.contains("## Approvals"));
-    assert!(build.contains("## Tools"));
-    assert!(build.contains("Mode: Build"));
-    assert!(plan.contains("Mode: Plan"));
-    assert_ne!(build, plan, "switching modes must change the tail only");
+    // The instruction block now rides in the stable system head: same inputs
+    // yield byte-identical output, and it carries approvals and tool notes.
+    let build_head =
+        stable_system_prompt_with(&config, "", &session, SessionMode::Build, None, &tools, &[]);
+    let build_head_again =
+        stable_system_prompt_with(&config, "", &session, SessionMode::Build, None, &tools, &[]);
+    assert_eq!(build_head, build_head_again, "stable head is deterministic");
+    assert!(build_head.starts_with(&bare));
+    assert!(build_head.contains("## Approvals"), "{build_head}");
+    assert!(build_head.contains("## Tools"), "{build_head}");
+    assert!(build_head.contains("Mode: Build"), "{build_head}");
 
-    // The one-shot wrapper still shows the model everything.
+    let plan_head =
+        stable_system_prompt_with(&config, "", &session, SessionMode::Plan, None, &tools, &[]);
+    assert!(plan_head.contains("Mode: Plan"));
+    assert_ne!(build_head, plan_head, "switching modes changes the head");
+
+    // The tail keeps only mutable session state and no longer repeats the
+    // approvals / tool / coordinator instructions that moved to the head.
+    for context in [SessionMode::Build, SessionMode::Plan] {
+        let tail = session_directives(&config, &session, context, &tools, &[]);
+        assert!(!tail.contains("## Approvals"), "{tail}");
+        assert!(!tail.contains("## Tools"), "{tail}");
+        assert!(!tail.contains("You lead this project"), "{tail}");
+    }
+    // A worktree session still gets its mutable integration note in the tail.
+    let mut worktree = Session::new("id", "eix", "/home/me/eix");
+    worktree.worktree = Some("/tmp/wt".into());
+    let tail = session_directives(&config, &worktree, SessionMode::Build, &tools, &[]);
+    assert!(tail.contains("## Worktree integration"), "{tail}");
+
+    // The one-shot wrapper still shows the model everything: stable head plus
+    // whatever mutable tail remains.
     let combined = system_prompt(&config, "", &session, SessionMode::Build, None, &tools, &[]);
-    assert!(combined.starts_with(&head));
+    assert!(combined.starts_with(&build_head));
     assert!(combined.contains("Mode: Build"));
 }
 
@@ -3018,4 +3044,145 @@ async fn test_daemon_builds_a_usable_daemon_without_background_loops() {
     assert_eq!(task_dispatch_fallback(), Duration::from_millis(300));
     set_test_timings(None, None, None);
     assert_eq!(wake_debounce(), WAKE_DEBOUNCE);
+}
+
+/// The same workspace loaded twice in a row must not walk the instruction
+/// chain or rescan the workspace listing again; a config revision bump forces
+/// a rebuild.
+#[tokio::test]
+async fn static_context_cache_hits_on_repeat_and_rebuilds_on_config_rev() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("eix-static-cache-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "project rule\n").unwrap();
+
+    let config = Config::default();
+    // The cache belongs to one daemon instance, so this test gets its own and
+    // never observes another daemon's entries or counters.
+    let cache = crate::context::StaticContextCache::new();
+    let before = cache.rebuilds();
+    let hits = cache.hits();
+    let _ = StaticContext::load_in_project_with_cache(&cache, &config, &dir, None).await;
+    let rebuilt_once = cache.rebuilds();
+    let hits_once = cache.hits();
+    assert_eq!(rebuilt_once, before + 1, "first load rebuilds once");
+    assert_eq!(hits_once, hits, "first load is not a hit");
+
+    let reloaded = StaticContext::load_in_project_with_cache(&cache, &config, &dir, None).await;
+    assert!(
+        reloaded.has_memory_snapshot() == false,
+        "fixture sanity: a plain load carries no memory snapshot"
+    );
+    assert_eq!(
+        cache.rebuilds(),
+        rebuilt_once,
+        "second load must not rebuild"
+    );
+    assert_eq!(
+        cache.hits(),
+        hits_once + 1,
+        "second load is served from the cache"
+    );
+
+    // A config revision bump invalidates the entry even with the same cwd.
+    let rev = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as usize
+        | 0x8000_0000;
+    cache.set_config_rev(rev);
+    let _ = StaticContext::load_in_project_with_cache(&cache, &config, &dir, None).await;
+    assert_eq!(
+        cache.rebuilds(),
+        rebuilt_once + 1,
+        "a config revision change rebuilds"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The turn-start ledger cache: the second turn in one session appends only
+/// the events written after the first turn's `last_seq`, and the incremental
+/// result must equal a full rebuild.
+#[tokio::test]
+async fn turn_ledger_cache_appends_incrementally_and_matches_a_full_build() {
+    let daemon = test_daemon(Config::default()).await.expect("test daemon");
+    let session = eix_core::Session::new("s-cache", "cache", "/tmp");
+    daemon.store.create_session(&session).unwrap();
+    let tools = test_tools();
+    let static_context = StaticContext::empty(&daemon.config.load());
+    // Long history: >200 events so a full read is observably different work.
+    let mut batch = Vec::new();
+    for i in 0..220u64 {
+        batch.push((
+            EventKind::UserMessage,
+            user_message_payload(format!("turn {i}"), Vec::new(), None),
+        ));
+        batch.push((
+            EventKind::AssistantMessage,
+            serde_json::to_value(eix_core::AssistantMessagePayload {
+                text: format!("answer {i}"),
+                model: "m".into(),
+                reasoning: None,
+                reasoning_signature: None,
+                cancelled: false,
+                usage: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                phase: None,
+            })
+            .unwrap(),
+        ));
+    }
+    daemon.store.append_events("s-cache", &batch).unwrap();
+
+    let before = daemon.turn_ledger_full_reads();
+    let (events1, last_seq1, ledger1) = daemon
+        .load_turn_ledger("s-cache", &tools, &static_context)
+        .await
+        .unwrap();
+    assert_eq!(events1.len(), 440);
+    assert_eq!(last_seq1, 440);
+    assert_eq!(
+        daemon.turn_ledger_full_reads(),
+        before + 1,
+        "first turn reads fully"
+    );
+
+    // Second turn: only one new event, the cached ledger must extend it.
+    daemon
+        .store
+        .append_event(
+            "s-cache",
+            EventKind::UserMessage,
+            user_message_payload("last turn".into(), Vec::new(), None),
+        )
+        .unwrap();
+    let (events2, last_seq2, ledger2) = daemon
+        .load_turn_ledger("s-cache", &tools, &static_context)
+        .await
+        .unwrap();
+    assert_eq!(events2.len(), 441);
+    assert_eq!(last_seq2, 441);
+    assert_eq!(
+        daemon.turn_ledger_full_reads(),
+        before + 1,
+        "second turn must not read the whole log again"
+    );
+    // The incremental ledger must equal a full rebuild of the same events.
+    let full = daemon
+        .build_ledger_from_events("s-cache", &tools, &events2, &static_context)
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger2.messages(),
+        full.messages(),
+        "incremental ledger must match the full build"
+    );
+    assert_eq!(ledger2.info().total_tokens, full.info().total_tokens);
+    assert_eq!(ledger2.info().entries.len(), full.info().entries.len());
+    let _ = ledger1;
+    let _ = std::fs::remove_dir_all(&daemon.data_dir);
 }

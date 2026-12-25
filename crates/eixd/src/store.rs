@@ -41,14 +41,19 @@ const WAL_AUTOCHECKPOINT_PAGES: i32 = 2_000;
 /// Cached prepared statements per connection. Every hot-path SQL string is a
 /// fixed literal, so this only has to cover the handful the daemon reuses.
 const PREPARED_CACHE: usize = 32;
+/// Read-only connections opened per file-backed store. WAL readers do not
+/// block the writer, and separate connections let concurrent SELECTs run in
+/// parallel instead of serializing behind one mutex.
+const READ_POOL_SIZE: usize = 4;
 
 pub struct Store {
     conn: Mutex<Connection>,
-    /// Dedicated read-only connection. WAL lets it observe committed writes
-    /// without waiting for the writer lock, so a long SELECT no longer blocks
-    /// `append_event` for every other session. `None` for in-memory test
-    /// databases, which are private to one connection.
-    reader: Option<Mutex<Connection>>,
+    /// Pool of read-only connections. WAL lets each one observe committed
+    /// writes without waiting for the writer lock, and separate connections
+    /// let two SELECTs run in parallel instead of serializing behind one
+    /// mutex. Empty for in-memory test databases, which are private to one
+    /// connection.
+    readers: Vec<Mutex<Connection>>,
     /// Write transactions started on the writer connection. Tests assert that
     /// one call chain commits once instead of once per event.
     write_begins: AtomicUsize,
@@ -59,6 +64,14 @@ pub struct Store {
     /// size must issue the same few, so a prepare that drifts back inside the
     /// per-event loop shows up as growth.
     prepare_requests: AtomicUsize,
+    /// Rotating index into `readers`, so consecutive reads spread over the
+    /// pool instead of all contending for slot 0.
+    reader_next: AtomicUsize,
+    /// Serializes queued-prompt mutations in call order. `spawn_blocking`
+    /// tasks can start out of order, so the async wrappers take this fair
+    /// FIFO lock before hopping to the blocking pool: position allocation and
+    /// inserts then commit in the order the daemon received them.
+    queue_lock: Arc<tokio::sync::Mutex<()>>,
     /// Identity of this process's store, used to pause goals armed by an
     /// earlier daemon after a restart.
     boot_id: String,
@@ -237,14 +250,17 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Read-only queries. Falls back to the writer for in-memory databases.
+    /// Read-only queries. Rotates across the reader pool with an atomic index
+    /// so concurrent SELECTs use different connections. Falls back to the
+    /// writer for in-memory databases.
     fn read_conn(&self) -> MutexGuard<'_, Connection> {
-        match &self.reader {
-            Some(reader) => reader
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            None => self.conn(),
+        if self.readers.is_empty() {
+            return self.conn();
         }
+        let index = self.reader_next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[index]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -257,11 +273,16 @@ impl Store {
         let mut store = Self::init(conn)?;
         // Opened after `init` so the schema/WAL settings already exist. Read
         // only: a SELECT that accidentally writes fails loudly instead of
-        // silently racing the writer.
-        let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .with_context(|| format!("cannot open database for reading {}", path.display()))?;
-        reader.busy_timeout(Duration::from_secs(5))?;
-        store.reader = Some(Mutex::new(reader));
+        // silently racing the writer. One connection per reader slot so a long
+        // SELECT does not block another session's SELECT.
+        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .with_context(|| format!("cannot open database for reading {}", path.display()))?;
+            reader.busy_timeout(Duration::from_secs(5))?;
+            readers.push(Mutex::new(reader));
+        }
+        store.readers = readers;
         Ok(store)
     }
 
@@ -683,7 +704,9 @@ impl Store {
         drop_legacy_search_index(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
-            reader: None,
+            readers: Vec::new(),
+            reader_next: AtomicUsize::new(0),
+            queue_lock: Arc::new(tokio::sync::Mutex::new(())),
             write_begins: AtomicUsize::new(0),
             #[cfg(test)]
             fail_commits: AtomicUsize::new(0),
@@ -2244,6 +2267,13 @@ impl Store {
         &self.boot_id
     }
 
+    /// Number of read-only connections in the pool. File-backed stores open
+    /// [`READ_POOL_SIZE`] of them; in-memory stores share the writer and
+    /// report 0.
+    pub fn reader_pool_size(&self) -> usize {
+        self.readers.len()
+    }
+
     fn row_to_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
         let stored_status: String = row.get(2)?;
         let status = GoalStatus::from_str(&stored_status).unwrap_or_default();
@@ -3366,6 +3396,262 @@ impl Store {
         tokio::task::spawn_blocking(move || store.referenced_blob_ids())
             .await
             .context("blob reference query task failed")?
+    }
+
+    /// Async wrappers for the remaining hot-path store calls: every sync method
+    /// holds a `Mutex<Connection>`, so the turn loop and context maintenance
+    /// hop to the blocking pool instead of running SQLite on a runtime thread.
+    pub async fn clear_queued_async(self: &Arc<Self>, session_id: &str) -> Result<usize> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let guard = Arc::clone(&self.queue_lock).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.clear_queued(&session_id)
+        })
+        .await
+        .context("queue task failed")?
+    }
+
+    pub async fn clear_queued_origin_async(
+        self: &Arc<Self>,
+        session_id: &str,
+        origin: &str,
+    ) -> Result<usize> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let origin = origin.to_string();
+        let guard = Arc::clone(&self.queue_lock).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.clear_queued_origin(&session_id, &origin)
+        })
+        .await
+        .context("queue task failed")?
+    }
+
+    pub async fn take_queued_async(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<Option<QueuedPromptRow>> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let guard = Arc::clone(&self.queue_lock).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.take_queued(&session_id)
+        })
+        .await
+        .context("queue task failed")?
+    }
+
+    pub async fn list_queued_async(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<Vec<QueuedPromptRow>> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || store.list_queued(&session_id))
+            .await
+            .context("queue task failed")?
+    }
+
+    pub async fn push_queued_with_origin_async(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: &str,
+        images: &[String],
+        front: bool,
+        origin: Option<&str>,
+    ) -> Result<usize> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let text = text.to_string();
+        let images = images.to_vec();
+        let origin = origin.map(str::to_string);
+        let guard = Arc::clone(&self.queue_lock).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.push_queued_with_origin(&session_id, &text, &images, front, origin.as_deref())
+        })
+        .await
+        .context("queue task failed")?
+    }
+
+    pub async fn get_integration_async(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<Option<IntegrationState>> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::task::spawn_blocking(move || store.get_integration(&session_id))
+            .await
+            .context("integration task failed")?
+    }
+
+    pub async fn bind_next_task_turn_async(
+        self: &Arc<Self>,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<Task>> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let turn_id = turn_id.to_string();
+        tokio::task::spawn_blocking(move || store.bind_next_task_turn(&session_id, &turn_id))
+            .await
+            .context("task task failed")?
+    }
+
+    pub async fn max_seq_async(self: &Arc<Self>, id: &str) -> Result<u64> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.max_seq(&id))
+            .await
+            .context("event task failed")?
+    }
+
+    pub async fn goal_async(self: &Arc<Self>, id: &str) -> Result<Option<Goal>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.goal(&id))
+            .await
+            .context("goal task failed")?
+    }
+
+    pub async fn pause_goal_async(
+        self: &Arc<Self>,
+        id: &str,
+        reason: &str,
+    ) -> Result<Option<Goal>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        let reason = reason.to_string();
+        tokio::task::spawn_blocking(move || store.pause_goal(&id, &reason))
+            .await
+            .context("goal task failed")?
+    }
+
+    pub async fn complete_goal_async(
+        self: &Arc<Self>,
+        id: &str,
+        reason: &str,
+    ) -> Result<Option<Goal>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        let reason = reason.to_string();
+        tokio::task::spawn_blocking(move || store.complete_goal(&id, &reason))
+            .await
+            .context("goal task failed")?
+    }
+
+    pub async fn pause_stale_goals_async(self: &Arc<Self>) -> Result<Vec<(String, Goal)>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.pause_stale_goals())
+            .await
+            .context("goal task failed")?
+    }
+
+    pub async fn reset_session_async(self: &Arc<Self>, id: &str) -> Result<Option<Session>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.reset_session(&id))
+            .await
+            .context("session task failed")?
+    }
+
+    pub async fn child_sessions_async(self: &Arc<Self>, parent_id: &str) -> Result<Vec<Session>> {
+        let store = Arc::clone(self);
+        let parent_id = parent_id.to_string();
+        tokio::task::spawn_blocking(move || store.child_sessions(&parent_id))
+            .await
+            .context("session task failed")?
+    }
+
+    pub async fn sessions_idle_since_async(
+        self: &Arc<Self>,
+        cutoff_ms: i64,
+    ) -> Result<Vec<Session>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.sessions_idle_since(cutoff_ms))
+            .await
+            .context("session task failed")?
+    }
+
+    pub async fn delete_session_async(self: &Arc<Self>, id: &str) -> Result<bool> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.delete_session(&id))
+            .await
+            .context("session task failed")?
+    }
+
+    pub async fn delete_expired_credentials_async(
+        self: &Arc<Self>,
+        cutoff_ms: i64,
+    ) -> Result<usize> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.delete_expired_credentials(cutoff_ms))
+            .await
+            .context("credential task failed")?
+    }
+
+    pub async fn reclaim_space_async(self: &Arc<Self>) -> Result<()> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.reclaim_space())
+            .await
+            .context("reclaim task failed")?
+    }
+
+    pub async fn set_status_with_events_async(
+        self: &Arc<Self>,
+        id: &str,
+        status: SessionStatus,
+        events: &[(EventKind, Value)],
+    ) -> Result<Vec<Event>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        let events = events.to_vec();
+        tokio::task::spawn_blocking(move || store.set_status_with_events(&id, status, &events))
+            .await
+            .context("status task failed")?
+    }
+
+    pub async fn record_goal_round_async(
+        self: &Arc<Self>,
+        id: &str,
+        rounds: i64,
+        reason: &str,
+    ) -> Result<Option<Goal>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        let reason = reason.to_string();
+        tokio::task::spawn_blocking(move || store.record_goal_round(&id, rounds, &reason))
+            .await
+            .context("goal task failed")?
+    }
+
+    pub async fn get_session_async(self: &Arc<Self>, id: &str) -> Result<Option<Session>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.get_session(&id))
+            .await
+            .context("session task failed")?
+    }
+
+    pub async fn create_agent_session_async(
+        self: &Arc<Self>,
+        session: Session,
+        parent_name: &str,
+        label: &str,
+    ) -> Result<Session> {
+        let store = Arc::clone(self);
+        let parent_name = parent_name.to_string();
+        let label = label.to_string();
+        tokio::task::spawn_blocking(move || {
+            store.create_agent_session(session, &parent_name, &label)
+        })
+        .await
+        .context("session task failed")?
     }
 
     pub fn events_after(&self, id: &str, after_seq: u64) -> Result<Vec<Event>> {
@@ -4548,7 +4834,11 @@ mod tests {
             std::env::temp_dir().join(format!("eix-store-reader-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("eix.sqlite3")).unwrap();
-        assert!(store.reader.is_some(), "file stores should use a reader");
+        assert_eq!(
+            store.readers.len(),
+            READ_POOL_SIZE,
+            "file stores should open a pool of read-only connections"
+        );
 
         store.create_session(&session("s1")).unwrap();
         store
@@ -4559,15 +4849,16 @@ mod tests {
             )
             .unwrap();
 
-        // Both go through the read-only connection.
+        // Both go through the read-only pool.
         assert!(store.get_session("s1").unwrap().is_some());
         assert_eq!(store.events("s1").unwrap().len(), 1);
 
         // A write on the reader must fail rather than race the writer.
         {
-            let reader = store.reader.as_ref().unwrap();
-            let guard = reader.lock().unwrap();
-            assert!(guard.execute("DELETE FROM sessions", []).is_err());
+            for reader in &store.readers {
+                let guard = reader.lock().unwrap();
+                assert!(guard.execute("DELETE FROM sessions", []).is_err());
+            }
         }
 
         // The writer remains usable after the reader observed the committed row.

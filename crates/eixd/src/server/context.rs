@@ -59,6 +59,31 @@ struct LedgerFingerprint {
     contributors: Vec<String>,
 }
 
+/// Turn-start ledger cache: the event snapshot the previous turn built from
+/// and the ledger built from it. The next turn appends only events written
+/// after `last_seq` through `extend_ledger` instead of reading and replaying
+/// the whole log again.
+pub(super) struct TurnLedgerCache {
+    session_id: String,
+    boot_id: String,
+    config_rev: usize,
+    rewind_round: Option<i64>,
+    static_context: StaticContext,
+    events: Vec<Event>,
+    last_seq: u64,
+    ledger: Ledger,
+}
+
+/// How many times a turn ledger had to read the whole event log. Now a
+/// per-daemon counter on `Daemon::turn_ledger_full_reads`.
+
+impl Daemon {
+    #[cfg(test)]
+    pub(super) fn turn_ledger_full_reads(&self) -> usize {
+        self.turn_ledger_full_reads.load(Ordering::Relaxed)
+    }
+}
+
 pub(super) struct CachedLedgerInfo {
     fingerprint: LedgerFingerprint,
     built_at: Instant,
@@ -141,7 +166,7 @@ impl Daemon {
 
         if config.session_days > 0 {
             let cutoff = now.saturating_sub((config.session_days as i64).saturating_mul(DAY_MS));
-            for session in self.store.sessions_idle_since(cutoff)? {
+            for session in self.store.sessions_idle_since_async(cutoff).await? {
                 // A session with its own worktree keeps a directory outside the
                 // data dir; deleting the row alone would orphan it, so that
                 // case stays manual.
@@ -152,7 +177,7 @@ impl Daemon {
                 if running {
                     continue;
                 }
-                if !self.store.delete_session(&session.id)? {
+                if !self.store.delete_session_async(&session.id).await? {
                     continue;
                 }
                 report.snapshots += self.snapshots.remove_session(&session.id);
@@ -166,7 +191,7 @@ impl Daemon {
 
         if config.credential_days > 0 {
             let cutoff = now.saturating_sub((config.credential_days as i64).saturating_mul(DAY_MS));
-            report.credentials += self.store.delete_expired_credentials(cutoff)?;
+            report.credentials += self.store.delete_expired_credentials_async(cutoff).await?;
         }
 
         if config.process_log_days > 0 {
@@ -200,7 +225,7 @@ impl Daemon {
 
         // Only pay for a checkpoint when a delete actually freed pages.
         if report.sessions > 0 || report.credentials > 0 {
-            self.store.reclaim_space()?;
+            self.store.reclaim_space_async().await?;
         }
 
         Ok(report)
@@ -395,7 +420,7 @@ impl Daemon {
         let context_tokens = self.context_window_for(&model, route.context_tokens).await;
         let budget = self.context_budget(&config, &route, context_tokens);
         LedgerFingerprint {
-            seq: self.store.max_seq(&session.id).unwrap_or(0),
+            seq: self.store.max_seq_async(&session.id).await.unwrap_or(0),
             config_rev: self.config_rev.load(Ordering::Relaxed),
             mode: self.session_mode(session),
             token_scale: self.token_scale(&model).to_bits(),
@@ -404,7 +429,8 @@ impl Daemon {
             model,
             goal: self
                 .store
-                .goal(&session.id)
+                .goal_async(&session.id)
+                .await
                 .ok()
                 .flatten()
                 .map(|goal| (goal.text, goal.status, goal.reason, goal.rounds)),
@@ -557,7 +583,8 @@ impl Daemon {
                 loaded = if mode.is_chat() {
                     StaticContext::empty(&config)
                 } else {
-                    StaticContext::load_in_project(
+                    StaticContext::load_in_project_with_cache(
+                        &self.static_context,
                         &config,
                         &session.cwd,
                         self.project_root_for(&session).as_deref(),
@@ -585,6 +612,118 @@ impl Daemon {
             .await
     }
 
+    /// Load the event snapshot and ledger a turn starts from. A cached entry
+    /// for the same session, boot, config revision, rewind round and static
+    /// context is reused by appending only the events written after its
+    /// `last_seq`; anything else rebuilds from the full log.
+    pub(super) async fn load_turn_ledger(
+        &self,
+        session_id: &str,
+        tools: &[ToolDefinition],
+        static_context: &StaticContext,
+    ) -> Result<(Vec<Event>, u64, Ledger)> {
+        let boot_id = self.store.boot_id().to_string();
+        let config_rev = self.config_rev.load(Ordering::Relaxed);
+        let rewind_round = self.store.last_rewind_round(session_id).unwrap_or(None);
+        let cached = {
+            let cache = self
+                .turn_ledger_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache
+                .iter()
+                .find(|entry| {
+                    entry.session_id == session_id
+                        && entry.boot_id == boot_id
+                        && entry.config_rev == config_rev
+                        && entry.rewind_round == rewind_round
+                        && entry.static_context == *static_context
+                })
+                .map(|entry| (entry.events.clone(), entry.last_seq, entry.ledger.clone()))
+        };
+        if let Some((mut events, mut last_seq, mut ledger)) = cached {
+            let new_events = self.store.events_after_async(session_id, last_seq).await?;
+            if let Some(last) = new_events.last() {
+                last_seq = last.seq;
+            }
+            let before = events.len();
+            events.extend(new_events);
+            let extended = self
+                .extend_ledger(
+                    session_id,
+                    tools,
+                    &events,
+                    &events[before..],
+                    static_context,
+                    "",
+                    &mut ledger,
+                )
+                .await?;
+            if extended {
+                self.cache_turn_ledger(
+                    session_id,
+                    &boot_id,
+                    config_rev,
+                    rewind_round,
+                    static_context,
+                    &events,
+                    last_seq,
+                    &ledger,
+                );
+                return Ok((events, last_seq, ledger));
+            }
+        }
+        self.turn_ledger_full_reads.fetch_add(1, Ordering::Relaxed);
+        let events = self.store.events_async(session_id).await?;
+        let last_seq = events.last().map(|event| event.seq).unwrap_or(0);
+        let ledger = self
+            .build_ledger_from_events(session_id, tools, &events, static_context)
+            .await?;
+        self.cache_turn_ledger(
+            session_id,
+            &boot_id,
+            config_rev,
+            rewind_round,
+            static_context,
+            &events,
+            last_seq,
+            &ledger,
+        );
+        Ok((events, last_seq, ledger))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cache_turn_ledger(
+        &self,
+        session_id: &str,
+        boot_id: &str,
+        config_rev: usize,
+        rewind_round: Option<i64>,
+        static_context: &StaticContext,
+        events: &[Event],
+        last_seq: u64,
+        ledger: &Ledger,
+    ) {
+        let mut cache = self
+            .turn_ledger_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.retain(|entry| entry.session_id != session_id);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.push(TurnLedgerCache {
+            session_id: session_id.to_string(),
+            boot_id: boot_id.to_string(),
+            config_rev,
+            rewind_round,
+            static_context: static_context.clone(),
+            events: events.to_vec(),
+            last_seq,
+            ledger: ledger.clone(),
+        });
+    }
+
     /// Same as [`build_ledger_from_events`](Self::build_ledger_from_events), but
     /// with an explicit per-result tool-output cap. Pressure handling uses a
     /// smaller cap to prune free of charge before paying for a summary.
@@ -609,7 +748,8 @@ impl Daemon {
         let tasks = (!todos.is_empty()).then(|| todo_context(&todos));
         let goal = self
             .store
-            .goal(&session.id)?
+            .goal_async(&session.id)
+            .await?
             .filter(|goal| goal.is_open())
             .map(|goal| goal_context(&goal));
         let memory = self.context_memory(mode, &session, static_context).await;
@@ -645,7 +785,15 @@ impl Daemon {
             workspace: None,
         };
         let mut ledger = Ledger::build_with_state_and_static(
-            stable_system_prompt(&config, &model, &session, Some(&resources)),
+            stable_system_prompt_with(
+                &config,
+                &model,
+                &session,
+                mode,
+                Some(&resources),
+                tools,
+                &session_rules,
+            ),
             static_context,
             sections,
             events,
@@ -696,7 +844,8 @@ impl Daemon {
         let tasks = (!todos.is_empty()).then(|| todo_context(&todos));
         let goal = self
             .store
-            .goal(&session.id)?
+            .goal_async(&session.id)
+            .await?
             .filter(|goal| goal.is_open())
             .map(|goal| goal_context(&goal));
         let memory = self.context_memory(mode, &session, static_context).await;
@@ -733,12 +882,26 @@ impl Daemon {
         };
         // Only the new events can contribute images to appended entries.
         let images = load_event_images(new_events, Some(&self.blobs)).await;
+        // The instruction block (approval contract / coordinator note and tool
+        // notes) lives in the cached system head; recompute it here from the
+        // same inputs the full build used so an incremental extension keeps the
+        // stable prefix byte-identical.
+        let _ = system;
+        let system = stable_system_prompt_with(
+            &config,
+            &model,
+            &session,
+            mode,
+            Some(&resources),
+            tools,
+            &session_rules,
+        );
         let extended = ledger.try_extend(
             new_events,
             all_events,
             &images,
             self.tool_output_cap(session_id),
-            system.to_string(),
+            system,
             static_context,
             sections,
             tools,
@@ -1249,18 +1412,21 @@ impl Daemon {
                 .run_compact_after(session_id, turn_id, &summary)
                 .await
         };
-        let event = self.store.append_event(
-            session_id,
-            EventKind::ContextCompacted,
-            payload(&ContextCompactedPayload {
-                from_seq,
-                to_seq,
-                messages,
-                tokens,
-                summary,
-                rolling: !request.manual,
-            }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                session_id,
+                EventKind::ContextCompacted,
+                payload(&ContextCompactedPayload {
+                    from_seq,
+                    to_seq,
+                    messages,
+                    tokens,
+                    summary,
+                    rolling: !request.manual,
+                }),
+            )
+            .await?;
         self.emit_event(&event);
         if request.manual || request.force {
             // A deliberate compaction resets the automatic back-off; the next
@@ -1299,13 +1465,13 @@ impl Daemon {
         if session.origin == SessionOrigin::Agent || session.archived {
             return Ok(false);
         }
-        let Some(goal) = self.store.goal(session_id)? else {
+        let Some(goal) = self.store.goal_async(session_id).await? else {
             return Ok(false);
         };
-        if goal.status != eix_core::GoalStatus::Active || goal.boot != self.store.boot_id() {
+        if goal.status != eix_core::GoalStatus::Active || goal.boot != self.boot_id() {
             return Ok(false);
         }
-        let queued = self.store.list_queued(session_id)?;
+        let queued = self.store.list_queued_async(session_id).await?;
         if queued
             .iter()
             .any(|prompt| prompt.origin.as_deref() == Some("goal"))
@@ -1624,7 +1790,7 @@ impl Daemon {
         // belong to the session being cleared, not to the fresh one.
         self.clear_approvals(&params.session_id, "context cleared")
             .await;
-        self.store.reset_session(&params.session_id)?;
+        self.store.reset_session_async(&params.session_id).await?;
         self.todos.lock().await.remove(&params.session_id);
         // `reset_session` cleared the queue together with the event log.
         self.inputs.lock().await.remove(&params.session_id);

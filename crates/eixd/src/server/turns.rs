@@ -59,7 +59,7 @@ impl Daemon {
         let flag = self.turns.lock().await.get(session_id).cloned();
         // Cancelling also discards prompts queued behind the running turn, so
         // the result reflects both.
-        let dropped = self.store.clear_queued(session_id)?;
+        let dropped = self.store.clear_queued_async(session_id).await?;
         let cancelled = flag.is_some() || dropped > 0;
         if let Some(flag) = flag {
             flag.cancel();
@@ -163,13 +163,16 @@ impl Daemon {
         let session = self.require_session(&params.session_id)?;
         // The store is the queue: a daemon restart picks the prompt up again
         // instead of dropping work the user already handed over.
-        let position = self.store.push_queued_with_origin(
-            &session.id,
-            &text,
-            &params.images,
-            false,
-            params.origin.as_deref(),
-        )?;
+        let position = self
+            .store
+            .push_queued_with_origin_async(
+                &session.id,
+                &text,
+                &params.images,
+                false,
+                params.origin.as_deref(),
+            )
+            .await?;
         self.emit_value(
             "prompt.queued",
             json!({
@@ -190,7 +193,7 @@ impl Daemon {
     /// Remove and return the next queued prompt for `session_id`.
     /// Remove and return the next queued prompt for `session_id`.
     pub(super) async fn take_queued(&self, session_id: &str) -> Option<QueuedPromptRow> {
-        match self.store.take_queued(session_id) {
+        match self.store.take_queued_async(session_id).await {
             Ok(prompt) => prompt,
             Err(err) => {
                 crate::log_error!(
@@ -204,14 +207,18 @@ impl Daemon {
 
     /// Put a prompt back at the head of `session_id`'s queue after a lost race
     /// or a failed start, so the next taker sees it again.
-    pub(super) fn requeue_front(&self, session_id: &str, prompt: &QueuedPromptRow) {
-        if let Err(err) = self.store.push_queued_with_origin(
-            session_id,
-            &prompt.text,
-            &prompt.images,
-            true,
-            prompt.origin.as_deref(),
-        ) {
+    pub(super) async fn requeue_front(&self, session_id: &str, prompt: &QueuedPromptRow) {
+        if let Err(err) = self
+            .store
+            .push_queued_with_origin_async(
+                session_id,
+                &prompt.text,
+                &prompt.images,
+                true,
+                prompt.origin.as_deref(),
+            )
+            .await
+        {
             crate::log_error!(
                 "eixd: cannot requeue a prompt for {session_id}: {}",
                 redact(&format!("{err:#}"))
@@ -310,7 +317,7 @@ impl Daemon {
             };
             if self.require_session(session_id).is_err() {
                 // The session was deleted; drop the rest of its queue.
-                if let Err(err) = self.store.clear_queued(session_id) {
+                if let Err(err) = self.store.clear_queued_async(session_id).await {
                     crate::log_warn!(
                         "eixd: cannot drop the queue of deleted session {session_id}: {err:#}"
                     );
@@ -333,7 +340,7 @@ impl Daemon {
                         // Another submit claimed the session first. Leave the
                         // prompt for the turn that won; it drains the queue
                         // when it ends.
-                        self.requeue_front(session_id, &prompt);
+                        self.requeue_front(session_id, &prompt).await;
                         return;
                     }
                     if busy_retries >= 2 {
@@ -356,7 +363,7 @@ impl Daemon {
                     // dropping it; if a new turn claimed the session in the
                     // meantime, the check above parks it for that turn.
                     busy_retries += 1;
-                    self.requeue_front(session_id, &prompt);
+                    self.requeue_front(session_id, &prompt).await;
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -415,7 +422,7 @@ impl Daemon {
             Some(self.integration_lock.lock().await)
         };
         if !internal {
-            if let Some(state) = self.store.get_integration(&session.id)? {
+            if let Some(state) = self.store.get_integration_async(&session.id).await? {
                 // `repairing` means the queue is waiting for the agent; a
                 // user prompt may take over (the in-flight repair turn is
                 // still guarded by the turn lock below).
@@ -446,7 +453,7 @@ impl Daemon {
         };
 
         if !internal {
-            if let Some(mut state) = self.store.get_integration(&session.id)? {
+            if let Some(mut state) = self.store.get_integration_async(&session.id).await? {
                 if state.status != IntegrationStatus::Pending {
                     state.status = IntegrationStatus::Pending;
                     state.stage = None;
@@ -476,7 +483,11 @@ impl Daemon {
         };
         // A dispatched task must follow the turn that actually runs it. The
         // session queue is FIFO, so the oldest unbound task is this one.
-        if let Ok(Some(task)) = self.store.bind_next_task_turn(&session.id, &turn_id) {
+        if let Ok(Some(task)) = self
+            .store
+            .bind_next_task_turn_async(&session.id, &turn_id)
+            .await
+        {
             if let Ok(value) = serde_json::to_value(&task) {
                 self.emit_value("task.updated", value);
             }

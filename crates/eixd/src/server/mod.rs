@@ -1156,6 +1156,9 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         report_only_turns: std::sync::Mutex::new(HashMap::new()),
         board_reads: std::sync::Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
+        static_context: crate::context::StaticContextCache::new(),
+        turn_ledger_cache: std::sync::Mutex::new(Vec::new()),
+        turn_ledger_full_reads: AtomicUsize::new(0),
         goal_waiters: std::sync::Mutex::new(HashSet::new()),
         finished_turns: std::sync::Mutex::new(HashMap::new()),
         idempotent: std::sync::Mutex::new(HashMap::new()),
@@ -1994,6 +1997,14 @@ pub(crate) struct Daemon {
     board_reads: std::sync::Mutex<HashMap<SessionId, (String, u32)>>,
     /// In-flight turns, used for busy checks and cancellation.
     turns: Mutex<HashMap<SessionId, Arc<crate::cancel::Cancel>>>,
+    /// Per-daemon static context cache. A process-level static used to let
+    /// several daemon instances (each e2e test) share entries and counters.
+    static_context: crate::context::StaticContextCache,
+    /// Per-daemon turn-start ledger cache: last event snapshot and ledger per
+    /// session, so the next turn appends instead of rereading the whole log.
+    turn_ledger_cache: std::sync::Mutex<Vec<context::TurnLedgerCache>>,
+    /// Full-log turn ledger reads for this daemon, asserted by cache tests.
+    turn_ledger_full_reads: AtomicUsize,
     /// Sessions with a background-wake watcher already running for an active
     /// goal, keyed by kind (`goal-shell:<session>`, `goal-child:<session>`).
     goal_waiters: std::sync::Mutex<HashSet<String>>,
@@ -2554,8 +2565,12 @@ impl Daemon {
 
     /// Emit `turn.completed` and remember it, so `session.wait` can answer a
     /// caller that arrives just after the turn ended.
-    fn emit_turn_completed(&self, params: Value) {
+    async fn emit_turn_completed(&self, params: Value) {
         if let Some(session_id) = params.get("session_id").and_then(Value::as_str) {
+            // Unregister the turn before publishing `turn.completed`: a client
+            // that reacts to the event (`session.undo`, the next prompt) must
+            // not observe a turn that is already over as still running.
+            self.turns.lock().await.remove(session_id);
             if let Ok(mut finished) = self.finished_turns.lock() {
                 finished.insert(session_id.to_string(), params.clone());
             }
@@ -5392,6 +5407,9 @@ pub(crate) async fn test_daemon(config: Config) -> Result<Arc<Daemon>> {
         report_only_turns: std::sync::Mutex::new(HashMap::new()),
         board_reads: std::sync::Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
+        static_context: crate::context::StaticContextCache::new(),
+        turn_ledger_cache: std::sync::Mutex::new(Vec::new()),
+        turn_ledger_full_reads: AtomicUsize::new(0),
         goal_waiters: std::sync::Mutex::new(HashSet::new()),
         finished_turns: std::sync::Mutex::new(HashMap::new()),
         idempotent: std::sync::Mutex::new(HashMap::new()),

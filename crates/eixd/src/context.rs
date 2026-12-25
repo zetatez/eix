@@ -16,7 +16,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use eix_core::{
     AssistantMessagePayload, BudgetPlan, ChatMessage, Config, ContextCacheInfo,
@@ -43,7 +45,7 @@ const MAX_PREVIEW_CHARS: usize = 160;
 /// The parts of the ledger that do not change between tool rounds in one turn.
 /// Loading instructions walks the repository and `workspace_summary` runs git;
 /// caching both avoids paying that cost for every tool batch.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StaticContext {
     instructions: Vec<(String, String)>,
     workspace: Option<String>,
@@ -69,11 +71,10 @@ pub struct Sections {
     pub memory: Option<String>,
     pub tasks: Option<String>,
     pub goal: Option<String>,
-    /// Operational directives (approval contract, tool notes, worktree
-    /// integration). They depend on the mode, the permission rules and the
-    /// tool list, all of which can change mid-session; keeping them out of the
-    /// head system prompt stops a mode switch from invalidating the cached
-    /// prefix, so they are appended after history instead.
+    /// Mutable directives (worktree integration note). The instruction block
+    /// (approval contract, tool notes) now rides in the stable system head so
+    /// the provider's prefix cache covers it; only state that changes between
+    /// rounds stays here and is appended after history.
     pub directives: Option<String>,
     pub environment: Option<String>,
     /// Text contributed by plugins through the `context.section` hook. One
@@ -105,15 +106,23 @@ impl StaticContext {
     /// from `cwd`, so a session running in a linked worktree still obeys the
     /// conventions the user wrote once for the project.
     pub async fn load_in_project(config: &Config, cwd: &Path, project_root: Option<&Path>) -> Self {
-        let instructions = load_instructions(config, cwd, project_root).await;
-        let workspace = if config.context.workspace_summary {
-            workspace_summary(cwd).await
-        } else {
-            None
-        };
+        // One-shot callers get a private cache: keeping no shared static means
+        // two daemons in one process can never read each other's entries.
+        let cache = StaticContextCache::new();
+        Self::load_in_project_with_cache(&cache, config, cwd, project_root).await
+    }
+
+    /// Cached load against a daemon-owned [`StaticContextCache`].
+    pub async fn load_in_project_with_cache(
+        cache: &StaticContextCache,
+        config: &Config,
+        cwd: &Path,
+        project_root: Option<&Path>,
+    ) -> Self {
+        let loaded = static_context_cached(cache, config, cwd, project_root).await;
         Self {
-            instructions,
-            workspace,
+            instructions: loaded.0,
+            workspace: loaded.1,
             image_tokens: config.context.image_tokens,
             memory: None,
             memory_captured: false,
@@ -153,6 +162,7 @@ impl StaticContext {
     }
 }
 
+#[derive(Clone)]
 pub struct Ledger {
     entries: Vec<Entry>,
     compactions: Vec<Compaction>,
@@ -166,7 +176,7 @@ pub struct Ledger {
 /// Inputs that determine the stable prefix (system, instructions, skills,
 /// workspace, memory and tool schemas). Comparing them is much cheaper than
 /// rebuilding the entries they produce.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct StableInputs {
     system: String,
     instructions: Vec<(String, String)>,
@@ -211,6 +221,7 @@ impl StableInputs {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     info: ContextEntryInfo,
     messages: Vec<ChatMessage>,
@@ -2177,6 +2188,215 @@ async fn load_instructions(
         }
     }
     out
+}
+
+/// Cached static context for one workspace: the instruction chain plus the
+/// top-level workspace listing. Keyed on cwd, project root, the instruction
+/// config, an explicit config revision and a mtime/size fingerprint of every
+/// instruction file and of the top-level directory entries, so any of those
+/// changing rebuilds while a repeat load of the same workspace does not read
+/// the files again.
+#[derive(PartialEq, Eq)]
+struct StaticCacheKey {
+    cwd: PathBuf,
+    project_root: Option<PathBuf>,
+    config_rev: usize,
+    instructions_files: Vec<String>,
+    workspace_summary: bool,
+    compations: (bool, bool, bool, bool, bool),
+    files: Vec<(PathBuf, Option<(u64, u64)>)>,
+    listing: Vec<(String, Option<(u64, u64)>)>,
+}
+
+struct StaticCacheEntry {
+    key: StaticCacheKey,
+    instructions: Vec<(String, String)>,
+    workspace: Option<String>,
+}
+
+/// Per-daemon cache for [`StaticContext`] loads.
+///
+/// This used to be a process-level static, which meant several daemons in one
+/// test binary shared entries keyed by cwd, config revision and file mtimes:
+/// a reload in one daemon cleared another's table and cross-daemon hits hid
+/// rebuilds. Each `Daemon` owns its own cache so instances cannot collide.
+#[derive(Default)]
+pub struct StaticContextCache {
+    entries: StdMutex<Vec<StaticCacheEntry>>,
+    /// How many times the cached load rebuilt from disk; tests assert that a
+    /// second load of the same workspace leaves this unchanged.
+    rebuilds: AtomicUsize,
+    /// How many loads were answered from the cache; tests assert a repeat load
+    /// of the same workspace bumps this instead of rebuilding.
+    hits: AtomicUsize,
+    /// The daemon's config revision, so a config reload invalidates cached
+    /// static context even when the instruction fields happen to match.
+    config_rev: AtomicUsize,
+}
+
+impl StaticContextCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the daemon's current config revision for the static cache key.
+    pub fn set_config_rev(&self, rev: usize) {
+        self.config_rev.store(rev, AtomicOrdering::Relaxed);
+    }
+
+    /// Number of on-disk rebuilds for this daemon.
+    #[cfg(test)]
+    pub(crate) fn rebuilds(&self) -> usize {
+        self.rebuilds.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Number of cache hits for this daemon.
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> usize {
+        self.hits.load(AtomicOrdering::Relaxed)
+    }
+}
+
+fn instruction_names(config: &Config) -> Vec<String> {
+    let mut names = config.context.instructions_files.clone();
+    for name in eix_core::compat::project_instruction_names(&config.compations) {
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Every instruction path a workspace would read, in the same order
+/// `load_instructions` reads them. Used for the cache fingerprint.
+fn instruction_file_paths(
+    config: &Config,
+    cwd: &Path,
+    project_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(dir) = eix_core::config::default_config_path().parent() {
+        let path = dir.join("AGENTS.md");
+        if seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    }
+    for (path, _) in eix_core::compat::global_instruction_sources(&config.compations) {
+        if seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    }
+    let names = instruction_names(config);
+    if let Some(root) = project_root {
+        let path = root.join(".eix").join("PROJECT.md");
+        if seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    }
+    for dir in instruction_dirs(cwd) {
+        for name in &names {
+            let path = dir.join(name);
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+/// Top-level entries and their stamps, matching what `workspace_summary`
+/// reads (`.git` skipped, 80 entries max).
+fn workspace_listing(cwd: &Path) -> Vec<(String, Option<(u64, u64)>)> {
+    let Ok(read) = std::fs::read_dir(cwd) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" {
+            continue;
+        }
+        out.push((name, file_stamp(&entry.path())));
+        if out.len() >= 80 {
+            break;
+        }
+    }
+    out.sort();
+    out
+}
+
+async fn static_context_cached(
+    cache: &StaticContextCache,
+    config: &Config,
+    cwd: &Path,
+    project_root: Option<&Path>,
+) -> (Vec<(String, String)>, Option<String>) {
+    let files: Vec<(PathBuf, Option<(u64, u64)>)> =
+        instruction_file_paths(config, cwd, project_root)
+            .into_iter()
+            .map(|path| {
+                let stamp = file_stamp(&path);
+                (path, stamp)
+            })
+            .collect();
+    let listing = if config.context.workspace_summary {
+        workspace_listing(cwd)
+    } else {
+        Vec::new()
+    };
+    let key = StaticCacheKey {
+        cwd: cwd.to_path_buf(),
+        project_root: project_root.map(Path::to_path_buf),
+        config_rev: cache.config_rev.load(AtomicOrdering::Relaxed),
+        instructions_files: instruction_names(config),
+        workspace_summary: config.context.workspace_summary,
+        compations: (
+            config.compations.claude_code,
+            config.compations.opencode,
+            config.compations.codex_cli,
+            config.compations.gemini_cli,
+            config.compations.pi,
+        ),
+        files,
+        listing,
+    };
+    if let Ok(entries) = cache.entries.lock() {
+        if let Some(entry) = entries.iter().find(|entry| entry.key == key) {
+            cache.hits.fetch_add(1, AtomicOrdering::Relaxed);
+            return (entry.instructions.clone(), entry.workspace.clone());
+        }
+    }
+    let instructions = load_instructions(config, cwd, project_root).await;
+    let workspace = if config.context.workspace_summary {
+        workspace_summary(cwd).await
+    } else {
+        None
+    };
+    cache.rebuilds.fetch_add(1, AtomicOrdering::Relaxed);
+    if let Ok(mut entries) = cache.entries.lock() {
+        entries.retain(|entry| entry.key != key);
+        if entries.len() >= 64 {
+            entries.clear();
+        }
+        entries.push(StaticCacheEntry {
+            key,
+            instructions: instructions.clone(),
+            workspace: workspace.clone(),
+        });
+    }
+    (instructions, workspace)
 }
 
 /// Estimated tokens the instruction sector will spend for one workspace: every

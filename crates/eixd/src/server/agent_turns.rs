@@ -389,6 +389,11 @@ fn goal_round_scan(events: &[Event]) -> GoalRound {
 }
 
 impl Daemon {
+    /// Identity of this daemon process. In-memory, no database access.
+    pub(super) fn boot_id(&self) -> &str {
+        self.store.boot_id()
+    }
+
     pub(super) fn transition(&self, id: &str, to: SessionStatus) -> Result<Session> {
         let before = self.require_session(id)?;
         if before.status == to {
@@ -581,14 +586,13 @@ impl Daemon {
                     redact(&format!("{err:#}"))
                 );
                 let message = format!("{err:#}");
-                self.fail_turn(&session_id, &turn_id, &message);
+                self.fail_turn(&session_id, &turn_id, &message).await;
                 self.pause_active_goal(&session_id, &format!("The session failed: {message}"));
                 self.plugins
                     .run_turn_end(&session_id, &turn_id, false, Some(message));
             }
         }
         self.clear_approvals(&session_id, "turn finished").await;
-        self.turns.lock().await.remove(&session_id);
         // Naming is deliberately off the critical path: the turn has already
         // completed, and a provider hiccup falls back to a local title. Spawn
         // it so a slow or hanging provider call cannot delay this turn's
@@ -677,9 +681,10 @@ impl Daemon {
         }
     }
 
-    fn has_running_child_sessions(&self, session_id: &str) -> bool {
+    async fn has_running_child_sessions(self: &Arc<Self>, session_id: &str) -> bool {
         self.store
-            .child_sessions(session_id)
+            .child_sessions_async(session_id)
+            .await
             .map(|children| children.iter().any(|child| child.status.is_busy()))
             .unwrap_or(false)
     }
@@ -728,11 +733,11 @@ impl Daemon {
         goal_updated_at: i64,
         note: &str,
     ) {
-        let Ok(Some(goal)) = self.store.goal(session_id) else {
+        let Ok(Some(goal)) = self.store.goal_async(session_id).await else {
             return;
         };
         if goal.status != GoalStatus::Active
-            || goal.boot != self.store.boot_id()
+            || goal.boot != self.boot_id()
             || goal.updated_at != goal_updated_at
         {
             return;
@@ -745,7 +750,8 @@ impl Daemon {
         }
         if self
             .store
-            .list_queued(session_id)
+            .list_queued_async(session_id)
+            .await
             .map(|queued| {
                 queued
                     .iter()
@@ -758,16 +764,17 @@ impl Daemon {
         let prompt = goal_continuation_prompt(&goal, &[note]);
         match self
             .store
-            .push_queued_with_origin(session_id, &prompt, &[], false, Some("goal"))
+            .push_queued_with_origin_async(session_id, &prompt, &[], false, Some("goal"))
+            .await
         {
             Ok(_) => {
                 // Pause/clear may have raced the check above and drained the
                 // queue before this push landed; drop the stale wake.
                 let still_active = matches!(
-                    self.store.goal(session_id),
+                    self.store.goal_async(session_id).await,
                     Ok(Some(current))
                         if current.status == GoalStatus::Active
-                            && current.boot == self.store.boot_id()
+                            && current.boot == self.boot_id()
                             && current.updated_at == goal_updated_at
                 );
                 if !still_active {
@@ -805,11 +812,11 @@ impl Daemon {
         let sid = session_id.to_string();
         tokio::spawn(async move {
             loop {
-                let Ok(Some(goal)) = daemon.store.goal(&sid) else {
+                let Ok(Some(goal)) = daemon.store.goal_async(&sid).await else {
                     break;
                 };
                 if goal.status != GoalStatus::Active
-                    || goal.boot != daemon.store.boot_id()
+                    || goal.boot != daemon.boot_id()
                     || goal.updated_at != goal_updated_at
                 {
                     break;
@@ -845,16 +852,16 @@ impl Daemon {
         let sid = session_id.to_string();
         tokio::spawn(async move {
             loop {
-                let Ok(Some(goal)) = daemon.store.goal(&sid) else {
+                let Ok(Some(goal)) = daemon.store.goal_async(&sid).await else {
                     break;
                 };
                 if goal.status != GoalStatus::Active
-                    || goal.boot != daemon.store.boot_id()
+                    || goal.boot != daemon.boot_id()
                     || goal.updated_at != goal_updated_at
                 {
                     break;
                 }
-                if !daemon.has_running_child_sessions(&sid) {
+                if !daemon.has_running_child_sessions(&sid).await {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -978,7 +985,7 @@ impl Daemon {
         if session.origin == SessionOrigin::Agent || session.archived {
             return;
         }
-        let goal = match self.store.goal(session_id) {
+        let goal = match self.store.goal_async(session_id).await {
             Ok(Some(goal)) => goal,
             Ok(None) => return,
             Err(err) => {
@@ -993,7 +1000,7 @@ impl Daemon {
         if goal.status != GoalStatus::Active {
             return;
         }
-        if goal.boot != self.store.boot_id() {
+        if goal.boot != self.boot_id() {
             self.pause_active_goal(session_id, "The server restarted while the goal was active");
             return;
         }
@@ -1001,7 +1008,8 @@ impl Daemon {
         // queued; the reviewer must not append behind it.
         if self
             .store
-            .list_queued(session_id)
+            .list_queued_async(session_id)
+            .await
             .map(|queued| !queued.is_empty())
             .unwrap_or(true)
         {
@@ -1009,7 +1017,7 @@ impl Daemon {
         }
         // The session's own sub-agent will wake it when it finishes. Reviewing
         // now would see unfinished work; wait for it to settle and wake the goal.
-        if self.has_running_child_sessions(session_id) {
+        if self.has_running_child_sessions(session_id).await {
             self.spawn_goal_child_wake(session_id, goal.updated_at);
             return;
         }
@@ -1095,7 +1103,7 @@ impl Daemon {
             self.pause_active_goal(session_id, "The goal reviewer gave no usable verdict");
             return;
         };
-        let current = match self.store.goal(session_id) {
+        let current = match self.store.goal_async(session_id).await {
             Ok(Some(current)) => current,
             Ok(None) => return,
             Err(err) => {
@@ -1107,14 +1115,15 @@ impl Daemon {
             }
         };
         if current.status != GoalStatus::Active
-            || current.boot != self.store.boot_id()
+            || current.boot != self.boot_id()
             || current.updated_at != goal.updated_at
         {
             return;
         }
         if self
             .store
-            .list_queued(session_id)
+            .list_queued_async(session_id)
+            .await
             .map(|queued| !queued.is_empty())
             .unwrap_or(true)
         {
@@ -1124,7 +1133,11 @@ impl Daemon {
             "wait" => {
                 self.spawn_goal_process_wake(session_id, current.updated_at);
             }
-            "done" => match self.store.complete_goal(session_id, &verdict.reason) {
+            "done" => match self
+                .store
+                .complete_goal_async(session_id, &verdict.reason)
+                .await
+            {
                 Ok(Some(goal)) => {
                     let payload = json!({ "session_id": session_id, "goal": goal });
                     self.emit_value("goal.updated", payload.clone());
@@ -1151,7 +1164,8 @@ impl Daemon {
                 let rounds = current.rounds + 1;
                 match self
                     .store
-                    .record_goal_round(session_id, rounds, &verdict.reason)
+                    .record_goal_round_async(session_id, rounds, &verdict.reason)
+                    .await
                 {
                     Ok(Some(goal)) => {
                         self.emit_value(
@@ -1175,19 +1189,23 @@ impl Daemon {
                                 repeated_note.unwrap_or_default(),
                             ],
                         );
-                        match self.store.push_queued_with_origin(
-                            session_id,
-                            &prompt,
-                            &[],
-                            false,
-                            Some("goal"),
-                        ) {
+                        match self
+                            .store
+                            .push_queued_with_origin_async(
+                                session_id,
+                                &prompt,
+                                &[],
+                                false,
+                                Some("goal"),
+                            )
+                            .await
+                        {
                             Ok(_) => {
                                 let still_active = matches!(
-                                    self.store.goal(session_id),
+                                    self.store.goal_async(session_id).await,
                                     Ok(Some(current))
                                         if current.status == GoalStatus::Active
-                                            && current.boot == self.store.boot_id()
+                                            && current.boot == self.boot_id()
                                             && current.updated_at == goal.updated_at
                                 );
                                 if !still_active {
@@ -1415,18 +1433,28 @@ impl Daemon {
                     .await;
                 let memory = self.memory.read(&session.cwd).await;
                 let project_root = self.project_root_for(&session);
+                self.static_context
+                    .set_config_rev(self.config_rev.load(Ordering::Relaxed));
                 Arc::new(
-                    StaticContext::load_in_project(&config, &session.cwd, project_root.as_deref())
-                        .await
-                        .with_workspace(workspace)
-                        .with_memory(memory),
+                    StaticContext::load_in_project_with_cache(
+                        &self.static_context,
+                        &config,
+                        &session.cwd,
+                        project_root.as_deref(),
+                    )
+                    .await
+                    .with_workspace(workspace)
+                    .with_memory(memory),
                 )
             }
         };
-        let mut events = self.store.events_async(session_id).await?;
-        let mut last_seq = events.last().map(|event| event.seq).unwrap_or(0);
-        let ledger = self
-            .build_ledger_from_events(session_id, allowed_tools, &events, &static_context)
+        // The previous turn left its event snapshot and ledger behind keyed on
+        // this session, the boot, the config revision, the rewind round and the
+        // static context. Reusing it appends only the events written since its
+        // `last_seq` instead of reading and replaying the whole log again;
+        // anything that changed falls back to the full read inside the helper.
+        let (mut events, mut last_seq, ledger) = self
+            .load_turn_ledger(session_id, allowed_tools, &static_context)
             .await?;
         let (mut ledger, _) =
             if config.context.auto_compact && session.origin != SessionOrigin::Agent {
@@ -1586,7 +1614,8 @@ impl Daemon {
 
         for round in 0usize.. {
             if cancel.load(Ordering::SeqCst) {
-                self.finish_cancelled(session_id, turn_id, "", "", &model)?;
+                self.finish_cancelled(session_id, turn_id, "", "", &model)
+                    .await?;
                 return Ok(TurnOutcome::Cancelled);
             }
 
@@ -1819,7 +1848,8 @@ impl Daemon {
                         &streamed,
                         &streamed_reasoning,
                         &model,
-                    )?;
+                    )
+                    .await?;
                     return Ok(TurnOutcome::Cancelled);
                 }
 
@@ -1890,7 +1920,8 @@ impl Daemon {
                             &streamed,
                             &streamed_reasoning,
                             &model,
-                        )?;
+                        )
+                        .await?;
                         return Ok(TurnOutcome::Cancelled);
                     }
                     Err(err)
@@ -2045,7 +2076,8 @@ impl Daemon {
                     }),
                 );
                 if sleep_cancellable(delay, cancel).await {
-                    self.finish_cancelled(session_id, turn_id, "", "", &model)?;
+                    self.finish_cancelled(session_id, turn_id, "", "", &model)
+                        .await?;
                     return Ok(TurnOutcome::Cancelled);
                 }
             };
@@ -2382,7 +2414,8 @@ impl Daemon {
                     "cost": cost,
                     "duration_ms": duration_ms,
                     "rounds": round + 1,
-                }));
+                }))
+                .await;
                 return Ok(TurnOutcome::Completed(final_text));
             }
 
@@ -2452,7 +2485,8 @@ impl Daemon {
             .await?;
             tool_calls_run += completion.tool_calls.len();
             if cancel.load(Ordering::SeqCst) {
-                self.finish_cancelled(session_id, turn_id, "", "", &model)?;
+                self.finish_cancelled(session_id, turn_id, "", "", &model)
+                    .await?;
                 return Ok(TurnOutcome::Cancelled);
             }
         }
@@ -3269,14 +3303,16 @@ impl Daemon {
         // without persisting a widening that was meant to be temporary.
         child.mode = self
             .store
-            .get_session(&parent.id)
+            .get_session_async(&parent.id)
+            .await
             .ok()
             .flatten()
             .map(|stored| stored.mode)
             .unwrap_or(parent.mode);
         child = self
             .store
-            .create_agent_session(child, &parent.name, &label)?;
+            .create_agent_session_async(child, &parent.name, &label)
+            .await?;
         self.emit_session(&child);
 
         let child_cancel = crate::cancel::Cancel::new();
@@ -3582,20 +3618,23 @@ impl Daemon {
         // The prompt and the running status are one fact for this child. One
         // transaction commits both, so `attach` never replays a prompt under a
         // still-`idle` row.
-        let events = self.store.set_status_with_events(
-            &child.id,
-            SessionStatus::Running,
-            &[(
-                EventKind::UserMessage,
-                payload(&UserMessagePayload {
-                    text: prompt.to_string(),
-                    images: Vec::new(),
-                    // A child agent's prompt is the parent's instructions, not
-                    // a person typing into this session.
-                    origin: None,
-                }),
-            )],
-        )?;
+        let events = self
+            .store
+            .set_status_with_events_async(
+                &child.id,
+                SessionStatus::Running,
+                &[(
+                    EventKind::UserMessage,
+                    payload(&UserMessagePayload {
+                        text: prompt.to_string(),
+                        images: Vec::new(),
+                        // A child agent's prompt is the parent's instructions, not
+                        // a person typing into this session.
+                        origin: None,
+                    }),
+                )],
+            )
+            .await?;
         for event in &events {
             self.emit_event(event);
         }
@@ -3621,7 +3660,8 @@ impl Daemon {
             Ok(TurnOutcome::Completed(text)) => Ok(text),
             Ok(TurnOutcome::Cancelled) => bail!("sub-agent cancelled"),
             Err(err) => {
-                self.fail_turn(&child.id, &turn_id, &format!("{err:#}"));
+                self.fail_turn(&child.id, &turn_id, &format!("{err:#}"))
+                    .await;
                 Err(err)
             }
         }
