@@ -33,13 +33,9 @@ stop a running turn.
 %install
 install -Dpm0755 eix %{buildroot}%{_bindir}/eix
 install -Dpm0755 eixd %{buildroot}%{_bindir}/eixd
-install -Dpm0755 eix-desktop %{buildroot}%{_bindir}/eix-desktop
-install -Dpm0644 share/applications/eix.desktop %{buildroot}%{_datadir}/applications/eix.desktop
 %files
 %{_bindir}/eix
 %{_bindir}/eixd
-%{_bindir}/eix-desktop
-%{_datadir}/applications/eix.desktop
 %doc README.md DESIGN.md
 
 %changelog

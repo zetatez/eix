@@ -438,7 +438,7 @@ output means "no opinion". Supported points are `tool.before`, `tool.after`, `pr
 
 Hook runs are shown live in the TUI only when they take longer than a short delay. A silent
 success leaves no record; a failed hook or one that returns non-empty output appends a persistent
-`hook.run` transcript event (and appears in the CLI/desktop transcript as well).
+`hook.run` transcript event (and appears in the CLI transcript as well).
 
 ## 12. Voice
 

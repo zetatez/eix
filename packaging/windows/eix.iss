@@ -22,18 +22,13 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-UninstallDisplayIcon={app}\eix-desktop.exe
+UninstallDisplayIcon={app}\eix.exe
 
 [Files]
 Source: "{#SourceDir}\eix.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\eixd.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\eix-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README-WINDOWS.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\eix"; Filename: "{app}\eix-desktop.exe"
+Name: "{group}\eix"; Filename: "{app}\eix.exe"
 Name: "{group}\Uninstall eix"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\eix"; Filename: "{app}\eix-desktop.exe"; Tasks: desktopicon
-
-[Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"

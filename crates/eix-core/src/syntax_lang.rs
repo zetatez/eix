@@ -1,9 +1,9 @@
-//! Fenced-code language aliases shared by both frontends.
+//! Fenced-code language aliases shared by frontends.
 //!
-//! The TUI and the desktop client both highlight Markdown code fences with the
-//! bundled `syntect` syntax set. That set resolves a language by name or file
+//! The TUI highlights Markdown code fences with the bundled `syntect` syntax
+//! set. That set resolves a language by name or file
 //! extension, but common fence tokens (`ts`, `golang`, `csharp`, `yml`, …) do
-//! not match either, so each frontend used to carry its own copy of the alias
+//! not match either, so frontends used to carry their own copies of the alias
 //! table and could drift. This is the single source of truth; callers pass the
 //! result to `SyntaxSet::find_syntax_by_token`.
 

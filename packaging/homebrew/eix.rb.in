@@ -9,7 +9,6 @@ class @CLASS@ < Formula
   def install
     bin.install "eix"
     bin.install "eixd"
-    bin.install "eix-desktop"
   end
 
   test do

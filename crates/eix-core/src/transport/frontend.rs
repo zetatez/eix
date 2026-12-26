@@ -1,8 +1,8 @@
 //! Client-side transport primitives shared by every frontend.
 //!
 //! Connecting, resolving the endpoint, launching `eixd` when it is not running,
-//! and the retry loop live here, so the TUI and the desktop window reach the
-//! daemon without either depending on the other's crate.
+//! and the retry loop live here, so frontends reach the daemon without
+//! depending on each other's crates.
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -110,7 +110,7 @@ pub fn resolve_endpoint_with_default(
 /// Open one transport stream to `endpoint`, whatever the platform's transport.
 ///
 /// This is the single connect path: the CLI client, the TUI's split reader and
-/// the desktop window all dial through here.
+/// other frontends all dial through here.
 pub async fn connect_stream(endpoint: &Endpoint) -> Result<(BoxRead, BoxWrite)> {
     let stream = super::connect(endpoint)
         .await

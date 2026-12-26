@@ -3,7 +3,7 @@
 A local coding agent with persistent sessions.
 
 The agent runs in a long-lived daemon, so a turn keeps going after you close the terminal. The
-terminal UI, the desktop window and other frontends attach to that same state.
+terminal UI and other frontends attach to that same state.
 
 <p align="center"><img src="assets/eix-two-panes-math.png" alt="eix TUI with two panes and rendered math" width="70%"></p>
 
@@ -12,7 +12,7 @@ terminal UI, the desktop window and other frontends attach to that same state.
 - Local first: sessions, transcripts, approvals and context live in `eixd` on your machine.
 - Approvable execution: shell commands can run in a `bubblewrap` sandbox gated by
 `allow`/`ask`/`deny`/`sandbox` rules ([docs/permissions.md](docs/permissions.md)).
-- One daemon, several frontends: `eix`, `eix-desktop`, HTTP/TCP, the Rust SDK and Neovim all
+- One daemon, several frontends: `eix`, HTTP/TCP, the Rust SDK and Neovim all
 attach to the same state, so a turn survives switching clients.
 - Many sessions at once: a coordinator dispatches worker sessions while you keep working
 ([docs/subagents.md](docs/subagents.md)).
@@ -21,7 +21,7 @@ attach to the same state, so a turn survives switching clients.
 ## Install
 
 ```sh
-make install   # incremental build; installs eix, eixd and eix-desktop to ~/.local/bin
+make install   # incremental build; installs eix and eixd to ~/.local/bin
 ```
 
 Also from this repo: `make package-deb`, `make package-rpm`, or the `PKGBUILD`. Prebuilt binaries
@@ -31,7 +31,6 @@ need glibc 2.35+ on Linux, macOS 11+; Rust 1.90+ to build. Optional: `bwrap`, an
 
 ```sh
 eix             # terminal UI
-eix-desktop     # native window on the same daemon
 eix doctor      # build, handshake and sandbox diagnostics
 ```
 
@@ -69,23 +68,20 @@ from the workspace root downwards, nearer files winning. `[tools] sandbox_networ
 
 ## Platforms
 
-|                  | TUI                    | Desktop       | Daemon       | Sandbox isolation                                      |
-| ---              | ---                    | ---           | ---          | ---                                                    |
-| Linux            | supported              | supported     | supported    | `bwrap`: files and network                             |
-| macOS            | supported              | supported     | supported    | none, `bwrap` is Linux-only                            |
-| Windows          | experimental           | experimental  | experimental | none: no file or network isolation, `eix doctor` warns |
-| Android (Termux) | supported, no graphics | not buildable | supported    | none, `bwrap` is Linux-only                            |
+|                  | TUI                    | Daemon       | Sandbox isolation                                      |
+| ---              | ---                    | ---          | ---                                                    |
+| Linux            | supported              | supported    | `bwrap`: files and network                             |
+| macOS            | supported              | supported    | none, `bwrap` is Linux-only                            |
+| Windows          | experimental           | experimental | none: no file or network isolation, `eix doctor` warns |
+| Android (Termux) | supported, no graphics | supported    | none, `bwrap` is Linux-only                            |
 
 Service install, named-pipe transport and the remaining limits: [docs/platform.md](docs/platform.md).
 
-Termux reports Linux but has no X11/Wayland session, so `make install` skips
-`eix-desktop`: its `winit` dependency resolves to `android-activity`, which
-needs the Android NDK and a native activity to run in. The TUI builds without
-`ratatui-image` for the same platform (its shared-memory path uses
-`rustix::shm`, absent on Android), which leaves display math, `mermaid`
-diagrams and image attachments on the character-grid fallback. `/math status`
-reports `ASCII fallback`; `make package` and `make dist` refuse to run there
-rather than ship a package that claims a desktop binary it could not build.
+Termux reports Linux but has no X11/Wayland session. The TUI still builds
+there without `ratatui-image` (its shared-memory path uses `rustix::shm`, absent
+on Android), which leaves display math, `mermaid` diagrams and image
+attachments on the character-grid fallback. `/math status` reports
+`ASCII fallback`.
 
 ## Documentation
 
@@ -120,7 +116,7 @@ OpenCode, Codex CLI, Gemini CLI or Pi load only when compatibility is switched o
 ## Build and test
 
 ```sh
-make build                     # eix, eixd, eix-desktop
+make build                     # eix, eixd
 cargo test --offline           # no network once dependencies are cached
 cargo fmt --check && cargo clippy --workspace --all-targets
 ```

@@ -8,7 +8,6 @@
 #   make test             all workspace tests
 #   make eval             eval entry: selftest -> offline smoke -> real (RUN_EVAL=1) -> doctor
 #   make run ARGS=doctor  run eix with arguments
-#   make run-desktop      run the desktop client (requires a display)
 #   make install          optimized build, then install to ~/.local/bin
 #   make clean            remove build and packaging artifacts
 #
@@ -45,15 +44,6 @@ VERSION ?= $(or \
 	$(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1))
 UNAME_S := $(shell uname -s 2>/dev/null || echo unknown)
 UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
-
-# Termux reports Linux but has no X11/Wayland session. eix-desktop's winit
-# dependency then resolves to android-activity, which requires the Android NDK
-# and its native-activity feature, so the desktop client cannot build there.
-# Every target that would build it skips it on an Android host.
-UNAME_O := $(shell uname -o 2>/dev/null || echo unknown)
-ANDROID_HOST := $(if $(or $(filter Android,$(UNAME_O)),$(TERMUX_VERSION)),1)
-DESKTOP_UNSUPPORTED = printf 'eix-desktop needs X11/Wayland and cannot build on Android (Termux)\n' >&2; exit 1;
-PACKAGING_UNSUPPORTED = printf 'packaging installs eix-desktop, which cannot build on Android (Termux); use `make install`\n' >&2; exit 1;
 
 # Relinking the two large binaries dominates an incremental install build, and
 # lld is several times faster than the default GNU linker. Use it for the local
@@ -136,37 +126,18 @@ RPM_IMAGE ?= fedora:latest
 SKIP_BUILD ?=
 BUILD_DEPS = $(if $(SKIP_BUILD),,build-release)
 
-# The application-menu entry. eix ships no icon set, so nothing is staged under
-# `icons/` and there is no icon cache to refresh: the desktop environment draws
-# the entry with its own default icon.
-DESKTOP_ENTRY := assets/eix.desktop
-
-# $(call stage-launcher,share_dir): install the application-menu entry.
-#
-# The entry ships with the repository, so a missing one is a hard error instead
-# of a silent skip: an install must never claim it added a menu entry it left
-# out. There is no icon to check for, and none to install.
-stage-launcher = $(if $(wildcard $(DESKTOP_ENTRY)),, $(error missing $(DESKTOP_ENTRY))) \
-	install -Dm0644 '$(DESKTOP_ENTRY)' '$(1)/applications/eix.desktop'; \
-	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database '$(1)/applications' >/dev/null 2>&1 || true
-
-# $(call stage,bin_dir,doc_dir[,share_dir]): install release binaries, docs, and
-# (when share_dir is given) the application-menu entry into a tree. eix-desktop
-# is staged only where it builds, so a staging tree never claims a binary the
-# build could not produce.
+# $(call stage,bin_dir,doc_dir): install release binaries and docs into a tree.
 stage = install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(1)/eix' \
 	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(1)/eixd' \
-	$(if $(ANDROID_HOST),,&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(1)/eix-desktop') \
-	&& install -m 0644 README.md docs/DESIGN.md '$(2)/' \
-	$(if $(3),&& $(call stage-launcher,$(3)))
+	&& install -m 0644 README.md docs/DESIGN.md '$(2)/'
 
 # $(call unstage,dir): drop a staging tree, then the shared parent if empty.
 unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-install build-release build-glibc test run build-desktop run-desktop \
-	install-desktop deps install release package android-packaging-guard \
+.PHONY: help build build-install build-release build-glibc test run \
+	deps install release package \
 	package-arch package-deb package-rpm package-darwin package-tar \
 	eval eval-selftest eval-offline eval-real eval-doctor eval-verify \
 	compat compat-glibc dist dist-linux dist-glibc clean
@@ -174,12 +145,6 @@ unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 PYTHON ?= python3
 RUN_EVAL ?=
 EVAL_TASKS ?=
-
-# Every packaging path installs eix-desktop, so a package built on an Android
-# host would either fail late or ship two binaries while claiming three. Refuse
-# before the build starts, the way build-desktop already does.
-android-packaging-guard:
-	$(if $(ANDROID_HOST),$(PACKAGING_UNSUPPORTED))
 
 help: ## Show this help
 	@printf 'Usage: make [target]\n\nTargets:\n'
@@ -191,13 +156,13 @@ help: ## Show this help
 	@printf 'Native package: %s\n' '$(NATIVE_FORMAT)'
 	@printf 'Portable build: %s via `make dist-glibc`\n' '$(GLIBC_IMAGE)'
 
-build: ## Build debug binaries (eix, eixd, eix-desktop)
-	$(CARGO) build --workspace $(if $(ANDROID_HOST),--exclude eix-desktop)
+build: ## Build debug binaries (eix, eixd)
+	$(CARGO) build --workspace
 
 build-release: ## Build release binaries (also used by packaging)
-	$(CARGO) build --workspace --release --locked $(if $(ANDROID_HOST),--exclude eix-desktop)
+	$(CARGO) build --workspace --release --locked
 
-build-install: ## Build the install binaries (eix + eixd + eix-desktop)
+build-install: ## Build the install binaries (eix + eixd)
 	@# Show what the build directory costs before it grows again. Printing only:
 	@# nothing here deletes a cache, and a missing directory is not an error.
 	@if [ -d '$(INSTALL_TARGET_DIR)/incremental' ]; then \
@@ -210,10 +175,10 @@ build-install: ## Build the install binaries (eix + eixd + eix-desktop)
 			"$$(du -sh '$(CARGO_TARGET_DIR)' 2>/dev/null | cut -f1)" '$(INSTALL_PROFILE)'; \
 	fi
 	$(INSTALL_BUILD_ENV) $(CARGO) build --profile $(INSTALL_PROFILE) --locked \
-		-p eix-tui -p eixd $(if $(ANDROID_HOST),,-p eix-desktop)
+		-p eix-tui -p eixd
 
 test: ## Run all workspace tests
-	$(CARGO) test --workspace $(if $(ANDROID_HOST),--exclude eix-desktop)
+	$(CARGO) test --workspace
 
 eval: ## Eval entry: selftest -> offline smoke -> real (RUN_EVAL=1) -> doctor
 	@$(MAKE) --no-print-directory eval-selftest
@@ -266,20 +231,6 @@ eval-verify: ## Eval reference solutions (verify_references.py)
 run: ## Run the eix TUI (ARGS="..." for CLI flags)
 	$(CARGO) run -p eix-tui --bin eix -- $(ARGS)
 
-build-desktop: ## Build the desktop client (eix-desktop)
-	$(if $(ANDROID_HOST),$(DESKTOP_UNSUPPORTED))
-	$(CARGO) build -p eix-desktop
-
-run-desktop: ## Run the desktop client (ARGS="..." for CLI flags)
-	$(CARGO) run -p eix-desktop -- $(ARGS)
-
-install-desktop: ## Install eix-desktop to PREFIX/bin (release build)
-	$(if $(ANDROID_HOST),$(DESKTOP_UNSUPPORTED))
-	$(CARGO) build -p eix-desktop --release --locked
-	@mkdir -p '$(BINDIR)'
-	install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(BINDIR)/eix-desktop'
-	@printf 'installed eix-desktop to %s\n' '$(BINDIR)'
-
 deps: ## Check build tools and print this distribution's install command
 	@missing=''; \
 	for tool in cargo cc make tar git; do \
@@ -300,19 +251,13 @@ deps: ## Check build tools and print this distribution's install command
 
 release: package ## Build release and package for this OS/arch
 
-install: build-install ## Install eix/eixd/eix-desktop to PREFIX/bin
+install: build-install ## Install eix/eixd to PREFIX/bin
 	@mkdir -p '$(DESTDIR)$(BINDIR)'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(DESTDIR)$(BINDIR)/eix'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(DESTDIR)$(BINDIR)/eixd'
-	@if [ -z '$(ANDROID_HOST)' ]; then \
-		install -m 0755 '$(INSTALL_TARGET_DIR)/eix-desktop' '$(DESTDIR)$(BINDIR)/eix-desktop'; \
-		$(call stage-launcher,$(DESTDIR)$(PREFIX)/share); \
-		printf 'installed eix, eixd and eix-desktop to %s (menu entry in %s/applications)\n' '$(BINDIR)' '$(PREFIX)/share'; \
-	else \
-		printf 'installed eix and eixd to %s (eix-desktop skipped: needs X11/Wayland)\n' '$(BINDIR)'; \
-	fi
+	@printf 'installed eix and eixd to %s\n' '$(BINDIR)'
 
-package: android-packaging-guard glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
+package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 
 # Warn (never fail) when packaging against a newer glibc than the supported
 # floor: the binaries work here, but not on the oldest distributions.
@@ -326,7 +271,7 @@ glibc-note:
 		fi; \
 	fi
 
-package-arch: android-packaging-guard $(BUILD_DEPS) ## Build an Arch Linux package with makepkg
+package-arch: $(BUILD_DEPS) ## Build an Arch Linux package with makepkg
 	@command -v makepkg >/dev/null 2>&1 || { \
 		printf 'makepkg not found (Arch Linux only)\n' >&2; exit 1; \
 	}
@@ -334,7 +279,7 @@ package-arch: android-packaging-guard $(BUILD_DEPS) ## Build an Arch Linux packa
 	BUILDDIR='$(MAKEPKG_BUILDDIR)' PKGDEST='$(abspath $(DIST_DIR))' makepkg -f --noconfirm
 	@printf 'Arch package: %s\n' "$$(ls -t '$(DIST_DIR)'/*.pkg.tar.* | head -n 1)"
 
-package-deb: android-packaging-guard $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb for this arch
+package-deb: $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb for this arch
 	@command -v dpkg-deb >/dev/null 2>&1 || { \
 		printf 'dpkg-deb not found (install dpkg or run on Debian/Ubuntu)\n' >&2; exit 1; \
 	}
@@ -342,7 +287,6 @@ package-deb: android-packaging-guard $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb
 	@mkdir -p '$(STAGE_DIR)/deb/DEBIAN' '$(STAGE_DIR)/deb/usr/bin' \
 		'$(STAGE_DIR)/deb/usr/share/doc/eix'
 	$(call stage,$(STAGE_DIR)/deb/usr/bin,$(STAGE_DIR)/deb/usr/share/doc/eix)
-	$(call stage-launcher,$(STAGE_DIR)/deb/usr/share)
 	@printf 'Package: eix\nVersion: %s\nArchitecture: %s\nMaintainer: eix contributors <noreply@github.com>\nDepends: libc6 (>= %s), libgcc-s1\nSection: devel\nPriority: optional\nDescription: Coding agent with a multi-session TUI\n eix is a daemon-backed coding agent with a native multi-session TUI\n and a Neovim frontend.\n' \
 		'$(VERSION)' '$(DEB_ARCH)' '$(GLIBC_FLOOR)' > '$(STAGE_DIR)/deb/DEBIAN/control'
 	@chmod 0644 '$(STAGE_DIR)/deb/DEBIAN/control'
@@ -371,11 +315,11 @@ package-rpm: package-tar ## Build a Fedora/RHEL RPM (rpmbuild, or a Fedora conta
 	@rm -rf '$(RPM_BUILDDIR)'
 	@printf 'RPM package: %s\n' "$$(ls '$(DIST_DIR)'/*.rpm | tail -n 1)"
 
-package-tar: android-packaging-guard $(BUILD_DEPS) ## Build a portable tar.gz for this OS/arch
+package-tar: $(BUILD_DEPS) ## Build a portable tar.gz for this OS/arch
 	@mkdir -p '$(DIST_DIR)'
 	@rm -rf '$(STAGE_DIR)/tar' '$(ARCHIVE)'
 	@mkdir -p '$(STAGE_DIR)/tar/eix-$(VERSION)'
-	$(call stage,$(STAGE_DIR)/tar/eix-$(VERSION),$(STAGE_DIR)/tar/eix-$(VERSION),$(STAGE_DIR)/tar/eix-$(VERSION)/share)
+	$(call stage,$(STAGE_DIR)/tar/eix-$(VERSION),$(STAGE_DIR)/tar/eix-$(VERSION))
 	@tar -czf '$(ARCHIVE)' -C '$(STAGE_DIR)/tar' 'eix-$(VERSION)'
 	@$(call unstage,$(STAGE_DIR)/tar)
 	@printf 'Portable archive: %s\n' '$(ARCHIVE)'

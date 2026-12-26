@@ -45,7 +45,7 @@ $staging = Join-Path $out "eix-$Version-x86_64-pc-windows-msvc"
 if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
-foreach ($exe in 'eix.exe', 'eixd.exe', 'eix-desktop.exe') {
+foreach ($exe in 'eix.exe', 'eixd.exe') {
     $source = Join-Path $release $exe
     if (-not (Test-Path $source)) { throw "missing $source; run scripts/build-windows.ps1 first" }
     Copy-Item $source (Join-Path $staging $exe)
@@ -54,7 +54,7 @@ foreach ($exe in 'eix.exe', 'eixd.exe', 'eix-desktop.exe') {
 $readme = @'
 eix for Windows (experimental)
 
-  1. Unzip anywhere and run eix-desktop.exe, or eix.exe for the terminal UI.
+  1. Unzip anywhere and run eix.exe for the terminal UI.
   2. To run the daemon as a service, open an administrator shell and run:
          eixd.exe --install-service
      It starts automatically and listens on the per-user named pipe.
@@ -65,7 +65,7 @@ eix for Windows (experimental)
      %LOCALAPPDATA%\eix. Set EIX_CONFIG or EIX_DATA_DIR to move either.
 
 Known limits: the sandbox has no file or network isolation on Windows
-(`eix doctor` warns, the desktop footer shows `iso —`), and the named pipe is
+(`eix doctor` warns), and the named pipe is
 guarded by its default DACL rather than Unix 0600 permission bits.
 '@
 Set-Content -Path (Join-Path $staging 'README-WINDOWS.txt') -Value $readme -Encoding utf8
