@@ -29,6 +29,7 @@ pub(crate) mod voice;
 pub(crate) mod widgets;
 mod workspace;
 
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, Stdio};
@@ -239,9 +240,10 @@ pub async fn run(
     app.set_plain_editor(saved_prefs.plain_editor());
     app.set_layout_order(&loaded.layout.enabled);
     app.set_launch_cwd(&cli_cwd);
-    let mut saved_workspace = workspace::load(&data_dir, &cli_cwd);
-    let mut saved_workspace_keys = vec![workspace::key(&cli_cwd)];
-    app.restore_workspace(saved_workspace.clone());
+    let saved_workspace = workspace::load(&data_dir, &cli_cwd);
+    let mut saved_workspaces = BTreeMap::new();
+    saved_workspaces.insert(workspace::key(&cli_cwd), saved_workspace.clone());
+    app.restore_workspace(saved_workspace);
     if let Ok(Some(defaults)) = eix_core::load_cli_config(&cli_cwd) {
         app.default_model = defaults.model;
         app.default_agent = defaults.agent;
@@ -390,31 +392,29 @@ pub async fn run(
             },
             _ = tokio::time::sleep_until(next_tick) => {
                 app.tick(&cmd_tx);
-                // Persist the open panes as they change under both the launch
-                // directory and the focused pane's working directory. A clean
-                // quit writes the same state again, but a crash, power loss or
-                // forced shutdown otherwise leaves a stale file and the next
-                // launch cannot reopen (and resume) the sessions that were
-                // running.
-                let workspace_dirs = app.workspace_dirs();
-                let workspace_keys: Vec<String> = workspace_dirs
+                // Persist the open panes as they change under each session's
+                // own workspace. A clean quit writes the same state again, but
+                // a crash, power loss or forced shutdown otherwise leaves a
+                // stale file and the next launch cannot reopen (and resume)
+                // the sessions that were running.
+                let snapshots = app.workspace_snapshots();
+                let current: BTreeMap<String, workspace::ActiveWorkspace> = snapshots
                     .iter()
-                    .map(|dir| workspace::key(dir))
+                    .map(|(dir, active)| (workspace::key(dir), active.clone()))
                     .collect();
-                let current = app.workspace_state();
-                if !current.sessions.is_empty()
-                    && (workspace_keys != saved_workspace_keys || current != saved_workspace)
-                {
+                let has_sessions = snapshots
+                    .iter()
+                    .any(|(_, active)| !active.sessions.is_empty());
+                if has_sessions && current != saved_workspaces {
                     let mut saved = true;
-                    for dir in &workspace_dirs {
-                        if let Err(err) = workspace::save(&data_dir, dir, &current) {
+                    for (dir, active) in &snapshots {
+                        if let Err(err) = workspace::save(&data_dir, dir, active) {
                             eprintln!("eix: cannot save active sessions: {err:#}");
                             saved = false;
                         }
                     }
                     if saved {
-                        saved_workspace = current;
-                        saved_workspace_keys = workspace_keys;
+                        saved_workspaces = current;
                     }
                 }
                 let now = tokio::time::Instant::now();
@@ -472,24 +472,42 @@ pub async fn run(
     // `should_quit`, and the workspace snapshot below skips these shells.
     app.cleanup_empty_sessions(&cmd_tx);
 
-    let active = app.workspace_state();
-    let workspace_dirs = app.workspace_dirs();
+    let snapshots = app.workspace_snapshots();
+    let has_sessions = snapshots
+        .iter()
+        .any(|(_, active)| !active.sessions.is_empty());
     let mut workspace_result: Result<()> = Ok(());
     if app.should_clear_active_workspace() {
-        for dir in &workspace_dirs {
+        let mut cleared = HashSet::new();
+        let launch = workspace::key(&cli_cwd);
+        cleared.insert(launch);
+        for (dir, _) in &snapshots {
+            cleared.insert(workspace::key(dir));
+        }
+        for (dir, _) in &snapshots {
+            if !cleared.remove(&workspace::key(dir)) {
+                continue;
+            }
             if let Err(err) = workspace::clear(&data_dir, dir) {
                 if workspace_result.is_ok() {
                     workspace_result = Err(err);
                 }
             }
         }
-    } else if active.sessions.is_empty() {
+        if cleared.contains(&workspace::key(&cli_cwd)) {
+            if let Err(err) = workspace::clear(&data_dir, &cli_cwd) {
+                if workspace_result.is_ok() {
+                    workspace_result = Err(err);
+                }
+            }
+        }
+    } else if !has_sessions {
         // An interrupted startup that never attached a pane, or one whose only
         // pane was an unused shell, must not erase the state saved by the
         // previous run.
     } else {
-        for dir in &workspace_dirs {
-            if let Err(err) = workspace::save(&data_dir, dir, &active) {
+        for (dir, active) in &snapshots {
+            if let Err(err) = workspace::save(&data_dir, dir, active) {
                 if workspace_result.is_ok() {
                     workspace_result = Err(err);
                 }

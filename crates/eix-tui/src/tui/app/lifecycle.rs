@@ -217,12 +217,47 @@ impl App {
     }
 
     /// Snapshot of the state to persist for this working directory.
+    #[allow(dead_code)]
     pub fn workspace_state(&self) -> ActiveWorkspace {
         ActiveWorkspace {
             sessions: self.workspace_sessions(),
             focused: self.workspace_focused(),
             layout: Some(self.layout.workspace_layout()),
         }
+    }
+
+    /// Pane snapshots grouped by the workspace each open session belongs to.
+    ///
+    /// A session and a coordinator conversation belong to the workspace of
+    /// their own `cwd` (Git root or plain directory). Grouping keeps one
+    /// workspace's panes from being saved under another workspace's key, so a
+    /// different launch directory never inherits this workspace's panes.
+    pub fn workspace_snapshots(&self) -> Vec<(PathBuf, ActiveWorkspace)> {
+        let layout = Some(self.layout.workspace_layout());
+        let mut groups: BTreeMap<String, (PathBuf, ActiveWorkspace)> = BTreeMap::new();
+        let focused = self.workspace_focused();
+        for view in &self.views {
+            let id = &view.session.id;
+            if self.is_unused_new_session(id) {
+                continue;
+            }
+            let key = crate::tui::workspace::key(&view.session.cwd);
+            let (_, active) = groups.entry(key).or_insert_with(|| {
+                (
+                    crate::tui::workspace::root(&view.session.cwd),
+                    ActiveWorkspace {
+                        sessions: Vec::new(),
+                        focused: None,
+                        layout,
+                    },
+                )
+            });
+            active.sessions.push(id.clone());
+            if focused.as_deref() == Some(id.as_str()) {
+                active.focused = Some(id.clone());
+            }
+        }
+        groups.into_values().collect()
     }
 
     /// Session ids currently open as panes, in pane order. Sessions this
@@ -816,14 +851,19 @@ impl App {
     /// startup. The focused id is discarded when its pane is gone.
     pub(super) fn take_restore_sessions(&mut self) -> Vec<String> {
         let requested = std::mem::take(&mut self.restore_sessions);
+        let workspace = self.launch_cwd.as_deref().map(crate::tui::workspace::key);
         let mut seen = HashSet::new();
         let restored: Vec<String> = requested
             .into_iter()
             .filter(|id| !id.is_empty() && seen.insert(id.clone()))
             .filter(|id| {
-                self.sessions
-                    .iter()
-                    .any(|session| session.id == *id && !session.is_agent())
+                self.sessions.iter().any(|session| {
+                    session.id == *id
+                        && !session.is_agent()
+                        && workspace.as_deref().is_none_or(|workspace| {
+                            crate::tui::workspace::key(&session.cwd) == workspace
+                        })
+                })
             })
             .collect();
         if self
@@ -873,12 +913,10 @@ impl App {
             .or_else(|| std::env::current_dir().ok())
     }
 
-    /// Directories this launch saves its pane snapshot under: the launch
-    /// directory and the focused pane's working directory. The launch entry
-    /// restores the layout next time the TUI starts from the same directory,
-    /// while the focused entry keeps a `/cd` snapshot in the directory the
-    /// user actually exits in. Duplicates are collapsed by the canonical
-    /// workspace key.
+    /// Directories associated with this launch: the launch directory and the
+    /// focused pane's working directory, collapsed by workspace key. Each
+    /// session's own workspace is handled by [`Self::workspace_snapshots`].
+    #[allow(dead_code)]
     pub fn workspace_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();

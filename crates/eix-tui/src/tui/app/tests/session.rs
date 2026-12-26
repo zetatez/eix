@@ -45,6 +45,90 @@ fn workspace_dirs_keep_the_launch_directory_and_the_focused_pane_directory() {
 }
 
 #[test]
+fn workspace_snapshots_group_sessions_by_their_own_workspace() {
+    let first = Path::new("/tmp/eix-snapshot-workspace-a");
+    let second = Path::new("/tmp/eix-snapshot-workspace-b");
+    let mut app = App::new(None);
+    app.set_launch_cwd(first);
+    app.layout = PaneLayout::Tabby;
+    for (id, cwd) in [("a1", first), ("b1", second), ("a2", first)] {
+        app.views
+            .push(SessionView::new(Session::new(id, id, cwd), Vec::new()));
+    }
+    app.focused = 1;
+    app.created_sessions.insert("unused".into());
+    app.views.push(SessionView::new(
+        Session::new("unused", "unused", second),
+        Vec::new(),
+    ));
+
+    let snapshots = app.workspace_snapshots();
+    let a = snapshots
+        .iter()
+        .find(|(dir, _)| crate::tui::workspace::key(dir) == crate::tui::workspace::key(first))
+        .map(|(_, active)| active)
+        .expect("launch workspace snapshot");
+    assert_eq!(a.sessions, vec!["a1", "a2"]);
+    assert_eq!(a.focused, None);
+    assert_eq!(a.layout, Some(WorkspaceLayout::Tabby));
+
+    let b = snapshots
+        .iter()
+        .find(|(dir, _)| crate::tui::workspace::key(dir) == crate::tui::workspace::key(second))
+        .map(|(_, active)| active)
+        .expect("second workspace snapshot");
+    assert_eq!(b.sessions, vec!["b1"]);
+    assert_eq!(b.focused.as_deref(), Some("b1"));
+    assert_eq!(b.layout, Some(WorkspaceLayout::Tabby));
+}
+
+#[test]
+fn restoring_a_workspace_drops_sessions_from_other_workspaces() {
+    let base = std::env::temp_dir().join(format!(
+        "eix-restore-workspace-{}-{}",
+        std::process::id(),
+        eix_core::now_ms()
+    ));
+    let first = base.join("first");
+    let second = base.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+
+    let mut app = App::new(None);
+    app.set_launch_cwd(&first);
+    app.restore_workspace(ActiveWorkspace {
+        sessions: vec!["a1".into(), "b1".into()],
+        focused: Some("b1".into()),
+        layout: Some(WorkspaceLayout::Tabby),
+    });
+    assert_eq!(app.layout, PaneLayout::Tabby);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let a = Session::new("a1", "a", &first);
+    let b = Session::new("b1", "b", &second);
+    app.handle_event(
+        Event::Sessions(vec![a.clone(), b], Vec::new(), Vec::new()),
+        &tx,
+    );
+
+    // Only the session belonging to the launch workspace is restored.
+    assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "a1"));
+    assert!(app.restore_queue.is_empty());
+    assert_eq!(app.restore_focused, None);
+    app.handle_event(
+        Event::Attached(AttachResult {
+            session: a,
+            events: Vec::new(),
+            has_more: false,
+            queued: Vec::new(),
+            goal: None,
+        }),
+        &tx,
+    );
+    assert_eq!(view_order(&app), vec!["a1"]);
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
 fn startup_opens_the_workspace_coordinator_when_no_layout_is_saved() {
     let cwd = std::env::current_dir().expect("cwd");
     let root = cwd.to_string_lossy().into_owned();

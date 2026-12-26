@@ -111,10 +111,68 @@ pub fn clear(data_dir: &Path, cwd: &Path) -> Result<()> {
 }
 
 pub(crate) fn key(cwd: &Path) -> String {
-    cwd.canonicalize()
-        .unwrap_or_else(|_| cwd.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+    root(cwd).to_string_lossy().into_owned()
+}
+
+/// Canonical directory that identifies the workspace containing `cwd`.
+///
+/// Inside a Git repository every directory maps to the repository root. A
+/// linked worktree maps to its main work tree, matching the daemon's project
+/// boundary. Outside a repository the canonical directory itself is the
+/// workspace.
+pub(crate) fn root(cwd: &Path) -> PathBuf {
+    let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    match git_repo_root(&canonical) {
+        Some(root) => root.canonicalize().unwrap_or(root),
+        None => canonical,
+    }
+}
+
+fn git_repo_root(cwd: &Path) -> Option<PathBuf> {
+    for dir in cwd.ancestors() {
+        let marker = dir.join(".git");
+        if marker.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        if marker.is_file() {
+            return Some(
+                main_worktree_for_gitfile(dir, &marker).unwrap_or_else(|| dir.to_path_buf()),
+            );
+        }
+    }
+    None
+}
+
+/// Resolve a `.git` link file (linked worktree or submodule) to the main
+/// checkout. A worktree's git dir has a `commondir` pointing at the main
+/// repository's `.git`, whose parent is the main work tree. A submodule git
+/// dir lives inside the superproject's `.git/modules/...` without `commondir`,
+/// so the submodule keeps its own root.
+fn main_worktree_for_gitfile(dir: &Path, marker: &Path) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(marker).ok()?;
+    let raw = content.trim().strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let gitdir = resolve_from(dir, Path::new(raw));
+    let gitdir = gitdir.canonicalize().unwrap_or(gitdir);
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = common.trim();
+    if common.is_empty() {
+        return None;
+    }
+    let common = resolve_from(&gitdir, Path::new(common));
+    let common = common.canonicalize().unwrap_or(common);
+    let main = common.parent()?;
+    main.join(".git").is_dir().then(|| main.to_path_buf())
+}
+
+fn resolve_from(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
 }
 
 fn state_path(data_dir: &Path) -> PathBuf {
@@ -212,6 +270,66 @@ mod tests {
             load(&data, Path::new("/tmp/eix-workspace-c")),
             ActiveWorkspace::default()
         );
+    }
+
+    #[test]
+    fn git_subdirectories_share_the_repository_workspace() {
+        let data = temp_dir();
+        let repo = temp_dir().join("repo");
+        let sub = repo.join("crates").join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let outside = temp_dir().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let root_key = key(&repo);
+        assert_eq!(key(&sub), root_key);
+        assert_ne!(key(&outside), root_key);
+        assert_eq!(root(&sub), repo.canonicalize().unwrap());
+
+        let active = ActiveWorkspace {
+            sessions: vec!["s1".into()],
+            focused: Some("s1".into()),
+            layout: Some(WorkspaceLayout::Tabby),
+        };
+        save(&data, &sub, &active).unwrap();
+        assert_eq!(load(&data, &repo), active);
+        assert_eq!(load(&data, &sub), active);
+        assert_eq!(load(&data, &outside), ActiveWorkspace::default());
+        std::fs::remove_dir_all(&data).ok();
+        std::fs::remove_dir_all(&repo).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn linked_worktrees_share_the_main_repository_workspace() {
+        let main = temp_dir().join("main");
+        std::fs::create_dir_all(main.join(".git").join("worktrees").join("feat")).unwrap();
+        std::fs::write(main.join(".git/worktrees/feat/commondir"), "../..\n").unwrap();
+        let worktree = temp_dir().join("feat");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", main.join(".git/worktrees/feat").display()),
+        )
+        .unwrap();
+
+        assert_eq!(key(&worktree.join("src")), key(&main));
+        std::fs::remove_dir_all(&main).ok();
+        std::fs::remove_dir_all(&worktree).ok();
+    }
+
+    #[test]
+    fn submodules_keep_their_own_workspace() {
+        let main = temp_dir().join("super");
+        std::fs::create_dir_all(main.join(".git").join("modules").join("sub")).unwrap();
+        let sub = main.join("sub");
+        std::fs::create_dir_all(sub.join("src")).unwrap();
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+
+        assert_eq!(key(&sub), key(&sub.join("src")));
+        assert_ne!(key(&sub), key(&main));
+        std::fs::remove_dir_all(&main).ok();
     }
 
     #[test]
