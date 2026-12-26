@@ -595,6 +595,8 @@ pub struct TextPromptState {
 
 pub struct App {
     pub(crate) backend: Backend,
+    /// Kept so a reconnect can wake the window the same way `Backend::spawn` does.
+    pub(crate) egui_ctx: egui::Context,
     pub(crate) endpoint: Endpoint,
     pub(crate) data_dir: PathBuf,
     pub(crate) config: Option<PathBuf>,
@@ -699,13 +701,19 @@ impl App {
         theme.apply(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(settings.font_scale);
 
-        let backend = Backend::spawn(endpoint.clone(), data_dir.clone(), config.clone());
+        let backend = Backend::spawn(
+            endpoint.clone(),
+            data_dir.clone(),
+            config.clone(),
+            cc.egui_ctx.clone(),
+        );
         let new_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         // Drop only stale pastes: files a queued prompt still points at must
         // survive the restart.
         let cleanup = prune_paste_files(&data_dir);
         let mut app = Self {
             backend,
+            egui_ctx: cc.egui_ctx.clone(),
             endpoint,
             data_dir,
             config,
@@ -782,6 +790,7 @@ impl App {
             self.endpoint.clone(),
             self.data_dir.clone(),
             self.config.clone(),
+            self.egui_ctx.clone(),
         );
         self.connection = Connection::Connecting;
         self.sessions.clear();

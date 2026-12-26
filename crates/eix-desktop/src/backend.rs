@@ -19,6 +19,25 @@ use tokio::sync::mpsc;
 
 use crate::client::{ensure_endpoint, NetEvent, Requester};
 
+/// Event channel plus the wakeup that makes the egui thread look at it.
+///
+/// The window is idle between frames (`eframe` sleeps until input or a repaint
+/// request), so a background event alone would sit in the channel until the
+/// user moved the mouse. Every send therefore requests a repaint.
+#[derive(Clone)]
+struct EventSink {
+    tx: std_mpsc::Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl EventSink {
+    fn send(&self, event: Event) -> Result<(), Event> {
+        let sent = self.tx.send(event);
+        self.ctx.request_repaint();
+        sent.map_err(|err| err.0)
+    }
+}
+
 #[derive(Debug)]
 pub enum Command {
     RefreshSessions,
@@ -201,9 +220,15 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn spawn(endpoint: Endpoint, data_dir: PathBuf, config: Option<PathBuf>) -> Self {
+    pub fn spawn(
+        endpoint: Endpoint,
+        data_dir: PathBuf,
+        config: Option<PathBuf>,
+        ctx: egui::Context,
+    ) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
+        let events = EventSink { tx: event_tx, ctx };
 
         std::thread::Builder::new()
             .name("eix-desktop-backend".into())
@@ -214,14 +239,14 @@ impl Backend {
                 {
                     Ok(runtime) => runtime,
                     Err(err) => {
-                        let _ = event_tx.send(Event::Error {
+                        let _ = events.send(Event::Error {
                             context: "runtime".into(),
                             message: format!("cannot start async runtime: {err}"),
                         });
                         return;
                     }
                 };
-                runtime.block_on(run(endpoint, data_dir, config, command_rx, event_tx));
+                runtime.block_on(run(endpoint, data_dir, config, command_rx, events));
             })
             .expect("cannot spawn backend thread");
 
@@ -245,7 +270,7 @@ async fn run(
     data_dir: PathBuf,
     config: Option<PathBuf>,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    events: std_mpsc::Sender<Event>,
+    events: EventSink,
 ) {
     if let Err(err) = ensure_endpoint(&endpoint, &data_dir, config.as_deref()).await {
         let _ = events.send(Event::Error {
@@ -324,17 +349,13 @@ async fn run(
 }
 
 /// Publish a terminal error, falling back to the log when nobody listens.
-fn report_terminal(events: &std_mpsc::Sender<Event>, reason: &str) {
+fn report_terminal(events: &EventSink, reason: &str) {
     if events.send(Event::Closed(reason.to_string())).is_err() {
         eprintln!("eix-desktop: connection closed: {reason}");
     }
 }
 
-async fn dispatch(
-    command: Command,
-    requester: &Requester,
-    events: &std_mpsc::Sender<Event>,
-) -> Result<()> {
+async fn dispatch(command: Command, requester: &Requester, events: &EventSink) -> Result<()> {
     match command {
         Command::RefreshSessions => {
             // Ask for archived threads too; the rail hides them unless the
@@ -768,4 +789,31 @@ async fn dispatch(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A queued event must also wake the window: eframe otherwise sleeps until
+    /// the next input, freezing streaming output and live cards until the user
+    /// happens to move the mouse.
+    #[test]
+    fn backend_events_wake_the_ui() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = std_mpsc::channel();
+        let events = EventSink {
+            tx,
+            ctx: ctx.clone(),
+        };
+        assert!(!ctx.has_requested_repaint());
+
+        assert!(events.send(Event::Closed("done".into())).is_ok());
+
+        match rx.try_recv().expect("event is queued") {
+            Event::Closed(reason) => assert_eq!(reason, "done"),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        assert!(ctx.has_requested_repaint(), "the UI was not woken");
+    }
 }
